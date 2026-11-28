@@ -1177,7 +1177,7 @@ end
 | `keys` / `values` | 0 | ハッシュ | **新しい配列**を返す。プールを 1 スロット使う |
 | `[]` | 2 | デバイス参照 | `$DML[100, 3]` で 3 個読んで**新しい配列**にする。1 スロット使う |
 | `loop` | 0 | self | **ブロック必須。`break` でしか終わりません。** ブロックに値は渡しません |
-| `new` | initialize 次第 | クラス | オブジェクトを作り、`initialize` があれば呼びます。`Array.new(n)` / `Array.new(n, v)` / `Array.new(n) { |i| }` と `Hash.new` も書けます (`Hash.new(0)` は未対応) |
+| `new` | initialize 次第 | クラス | オブジェクトを作り、`initialize` があれば呼びます。`Array.new(n)` / `Array.new(n, v)` / `Array.new(n) { |i| }` と `Hash.new` も書けます (`Hash.new(0)` は未対応。数え上げは `h[k] = (h[k] || 0) + 1`) |
 
 `times` / `upto` / `each` / `loop` はブロック無しで呼ぶと実行時エラーです。
 
