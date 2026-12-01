@@ -105,6 +105,7 @@ module FaRuby
       @header = parse_header
       parse_sections
       rewrite_index_sends(@irep) if @irep
+      rewrite_scoped_constants(@irep) if @irep
       self
     end
 
@@ -161,6 +162,187 @@ module FaRuby
       return OP_SETIDX if symbol == "[]=" && argc == 2
 
       nil
+    end
+
+    # `C::LIMIT` を 1 つの名前に畳む
+    #
+    # **`OP_GETMCNST` / `OP_SETMCNST` は実装しません。** VM に足すと
+    # いちばん大きいスクリプトが KV Studio の上限に近づきます。どちらも
+    # `OP_GETCONST` / `OP_SETCONST` と同じ `:BB` なので、**長さを変えずに**
+    # ここで書き換えられます (飛び先がずれません)。
+    #
+    #   OP_GETCONST R[1], C         OP_GETCONST R[1], C      (そのまま)
+    #   OP_GETMCNST 1, LIMIT    →   OP_GETCONST R[1], C::LIMIT
+    #
+    # **クラスの中で定義した定数も同じ名前に畳みます。**
+    # `class C; LIMIT = 7; end` の `LIMIT` は Ruby では `C::LIMIT` なので、
+    # 定義 (クラス本体の `OP_SETCONST`) とクラスの中からの読みを
+    # `C::LIMIT` に揃えないと、外からの `C::LIMIT` が別の枠を指します。
+    #
+    # **クラスの外から素の名前では読めなくなります。** 以前は名前が 1 つの
+    # 空間だったので `C` の中で定義した定数を外から `LIMIT` で読めて
+    # いました。いまは代入の無い定数になるので、`PlcCodegen` が
+    # 「代入されていない」と止めます (黙って nil にはなりません)。
+    #
+    # **ここに置くのは 3 つの出力が同じ書き換えを使うため**です (PLC・
+    # i8080・シミュレータ)。どのバックエンドも素の `OP_GETCONST` しか
+    # 知りません。
+    def rewrite_scoped_constants(irep, scope = nil, assigned = nil)
+      fold_constants(irep, scope, assigned)
+      bodies = class_bodies(irep)
+      irep.children.each_with_index do |child, i|
+        if (name = bodies[i])
+          # クラス本体。**その中の def とブロックも同じ名前空間**
+          rewrite_scoped_constants(child, name, constants_assigned_in(child))
+        else
+          rewrite_scoped_constants(child, scope, assigned)
+        end
+      end
+    end
+
+    OP_GETCONST = 0x1D
+    OP_SETCONST = 0x1E
+    OP_GETMCNST = 0x1F
+    OP_SETMCNST = 0x20
+    OP_CLASS    = 0x5C
+    OP_EXEC     = 0x5E
+
+    # 1 つの irep の中の定数の命令を畳む
+    #
+    # **クラスを置いたレジスタを覚えておきます。** `C::LIMIT` は
+    # `OP_GETCONST` でクラスを置いてから `OP_GETMCNST` が同じレジスタを
+    # 読む形で出てきます (代入は `R[a+1]` 側がクラス)。覚えたレジスタは
+    # **他の命令が書き込み先に取った時点で忘れます** — 覚え違いをすると
+    # 畳む相手を間違えるので、迷ったら畳まずに残します
+    # (`PlcCodegen#check_scoped_constants` が止めます)。
+    def fold_constants(irep, scope, assigned)
+      bytes = irep.instructions.b.bytes
+      plan = []          # [pc, 新しいオペコード, 元のシンボル番号, 畳んだ名前]
+      kept = Hash.new(0) # シンボル番号 => 畳まないままの参照の数
+      in_register = {}
+
+      each_instruction(bytes) do |pc, op|
+        a = bytes[pc + 1]
+        # **オペランドが 1 つの命令もあります** (`OP_STOP` など)。
+        # 末尾では `pc + 2` が無いので、名前を引く前に見ます
+        b = bytes[pc + 2]
+        name = b && irep.symbols[b]
+
+        case op
+        when OP_GETCONST, OP_SETCONST
+          if scope && name && assigned&.include?(name)
+            plan << [pc, op, b, "#{scope}::#{name}"]
+            in_register.delete(a)
+          else
+            kept[b] += 1
+            # クラス名かもしれない。次の `OP_GETMCNST` の相手になる
+            in_register[a] = name if op == OP_GETCONST && name
+          end
+        when OP_GETMCNST, OP_SETMCNST
+          # 読みはクラスが `R[a]`、代入は `R[a + 1]` (mruby の並び)
+          outer = in_register[op == OP_GETMCNST ? a : a + 1]
+          if outer && name
+            folded = op == OP_GETMCNST ? OP_GETCONST : OP_SETCONST
+            plan << [pc, folded, b, "#{outer}::#{name}"]
+          else
+            kept[b] += 1
+          end
+          in_register.delete(a)
+        else
+          # 書き込み先はどの命令もオペランド a。覚えていたら忘れる
+          in_register.delete(a)
+        end
+      end
+
+      apply_constant_plan(irep, bytes, plan, kept)
+    end
+
+    # 畳む計画をバイト列に書き戻す
+    #
+    # **名前を書き換えるだけで済むなら、そうします。** 畳んだ先が 1 つで、
+    # 畳まない参照も無ければ、シンボル表の名前を入れ替えれば足ります。
+    # 足してしまうと**どこからも指されない名前**が表に残り、用途が
+    # 決まらないのでメソッド名として番号を 1 つ食います。
+    def apply_constant_plan(irep, bytes, plan, kept)
+      return if plan.empty?
+
+      index_of = {}
+      plan.group_by { |(_, _, b, _)| b }.each do |b, group|
+        folded = group.map(&:last).uniq
+        if folded.size == 1 && kept[b].zero?
+          irep.symbols[b] = folded.first
+          index_of[[b, folded.first]] = b
+        else
+          # 1 つの irep が 2 つのクラスの同じ名前の定数を読んでいる。
+          # **番号を分けないと同じ枠になります**
+          folded.each { |name| index_of[[b, name]] = symbol_index_for(irep, name) }
+        end
+      end
+
+      plan.each do |pc, op, b, name|
+        bytes[pc]     = op
+        bytes[pc + 2] = index_of.fetch([b, name])
+      end
+      irep.instructions = bytes.pack("C*")
+    end
+
+    # その名前のシンボル番号。無ければ足す
+    #
+    # **256 を超えたら生成の前に止まります** (`check_symbols_per_irep`)。
+    # オペランドが 1 バイトなので、超えた番号は書けません。
+    def symbol_index_for(irep, name)
+      index = irep.symbols.index(name)
+      return index if index
+
+      irep.add_symbol(name)
+      irep.symbols.size - 1
+    end
+
+    # どの子 irep がどのクラスの本体か
+    #
+    # **`OP_EXEC` が指す子がクラス本体です。** `OP_CLASS` がどのレジスタに
+    # どの名前を置いたかを覚えておけば、相手の名前が分かります。
+    def class_bodies(irep)
+      bodies = {}
+      in_register = {}
+      bytes = irep.instructions.b.bytes
+      each_instruction(bytes) do |pc, op|
+        a = bytes[pc + 1]
+        case op
+        when OP_CLASS then in_register[a] = irep.symbols[bytes[pc + 2]]
+        when OP_EXEC  then bodies[bytes[pc + 2]] = in_register[a] if in_register[a]
+        end
+      end
+      bodies
+    end
+
+    # その irep とその子孫で代入されている定数の名前
+    #
+    # **入れ子のクラスは数えません。** 別の名前空間なので、外側の名前に
+    # 畳むと間違えます。
+    def constants_assigned_in(irep)
+      bytes = irep.instructions.b.bytes
+      names = []
+      each_instruction(bytes) do |pc, op|
+        names << irep.symbols[bytes[pc + 2]] if op == OP_SETCONST
+      end
+      bodies = class_bodies(irep)
+      irep.children.each_with_index do |child, i|
+        names.concat(constants_assigned_in(child)) unless bodies.key?(i)
+      end
+      names.compact
+    end
+
+    # 命令を 1 つずつ渡す。**長さは format から引きます**
+    def each_instruction(bytes)
+      pc = 0
+      while pc < bytes.size
+        info = OpcodeTable::MRUBY_OPCODES[bytes[pc]]
+        break unless info # 知らない命令。長さが分からないのでここで止める
+
+        yield pc, bytes[pc]
+        pc += 1 + OpcodeTable::FORMAT_SIZES.fetch(info[1], 0)
+      end
     end
 
     def parse_header

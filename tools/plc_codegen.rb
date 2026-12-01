@@ -74,9 +74,12 @@ module FaRuby
       check_limit("シンボル数", list.sum { |i| i.symbols.size }, layout.max_symbols)
       check_symbols_per_irep(list)
       check_undefined_methods(list)
+      # **`::` を先に見ます。** 畳めなかった `A::B::L` は「代入が無い」の
+      # 形でも引っ掛かりますが (`A::B` を読んでいることになる)、そちらの
+      # 文面では何を直せばよいか分かりません
+      check_scoped_constants
       check_read_only_variables(list)
       check_features(list)
-      check_scoped_constants
       check_array_new_sizes
       # メソッド表は ID で引くため、名前の数だけ枠が要る。溢れると表の外を
       # 読み書きしてしまうので、転送する前にここで止める
@@ -128,12 +131,19 @@ end
 # **実機で「未知のオペコード」にはしません。** 転送してから止まるのでは
 # 気づくのが遅すぎます。機能を外した機種 (MELSEC Q など) に、その機能を
 # 使ったプログラムを送ろうとしたら、ここで止めます。
-    # `C::LIMIT` の形は未対応
+    # 畳めなかった `::` の形
     #
-    # **実行時の「未知のオペコード 31」で気づくのは遅すぎます。** 入れ子の
-    # 定数は `OP_GETMCNST` / `OP_SETMCNST` になり、どちらも実装していません。
-    # 名前を 1 つの空間で扱っているので、`C::LIMIT` と書かず `LIMIT` と
-    # 書けばそのまま通ります。
+    # **`C::LIMIT` は通ります。** `MrbParser` が `OP_GETCONST` の 1 つの名前
+    # (`"C::LIMIT"`) に畳むので、ここに来るのは**相手のクラスがコンパイル時に
+    # 決まらなかったもの**だけです。
+    #
+    # | 書き方 | |
+    # |---|---|
+    # | `C::LIMIT` | 畳める |
+    # | `A::B::LIMIT` | **畳めない** (入れ子のクラスは未対応) |
+    # | `k = C; k::LIMIT` | **畳めない** (レジスタの中身は実行時に決まる) |
+    #
+    # **実行時の「未知のオペコード 31」で気づくのは遅すぎます。**
     # `Array.new(20)` のように大きさが書いてあれば、転送する前に止める
     #
     # **実行時にも止まります** (`ERROR=10`)。ここで見るのは、定数なら
@@ -154,9 +164,10 @@ end
       return if names.empty?
 
       raise CodegenError,
-            "#{names.join(' / ')} を `クラス::定数` の形では読めません。" \
-            "faRuby の定数は名前を 1 つの空間で分け合うので、" \
-            "`#{names.first}` と書いてください (doc/roadmap.md)"
+            "#{names.join(' / ')} を読む相手のクラスが決まりません。" \
+            "**`C::LIMIT` のように、クラスの名前を直接書いてください。** " \
+            "入れ子のクラス (`A::B::LIMIT`) と変数ごしの `k::LIMIT` は" \
+            "対応していません (doc/roadmap.md)"
     end
 
 def check_features(ireps)
@@ -305,9 +316,14 @@ OP_RETURN_CODE =
     # 変数の読み書きの命令。どれもオペランド b が名前
     #
     # `@foo` (OP_GETIV / OP_SETIV) と `$foo` (OP_GETGV / OP_SETGV) は同じ枠を
-    # 分け合うので、読み書きもまとめて数えます
-    READ_OPCODES  = %i[OP_GETGV OP_GETIV].freeze
-    WRITE_OPCODES = %i[OP_SETGV OP_SETIV].freeze
+    # 分け合うので、読み書きもまとめて数えます。
+    #
+    # **定数も入れています** (`OP_GETCONST` / `OP_SETCONST`)。クラス名も
+    # 設定定数も同じ命令で来ますが、**汎用グローバルの枠を取ったものだけ**を
+    # 見るので混ざりません。クラスの中で定義した定数を外から素の名前で
+    # 読んでいるプログラムが、ここで止まります。
+    READ_OPCODES  = %i[OP_GETGV OP_GETIV OP_GETCONST].freeze
+    WRITE_OPCODES = %i[OP_SETGV OP_SETIV OP_SETCONST].freeze
 
     # 読むだけで、どこにも代入が無い変数
     #
@@ -341,7 +357,25 @@ OP_RETURN_CODE =
       raise CodegenError,
             "代入されていない変数を読んでいます (#{missing.join(', ')})。" \
             "**どこにも代入がないので必ず nil になります。** 綴りを確かめて" \
-            "ください (デバイスや割り付けた名前なら読むだけで構いません)"
+            "ください (デバイスや割り付けた名前なら読むだけで構いません)" +
+            scope_hint(missing, written)
+    end
+
+    # クラスの中にある同じ名前の定数を教える
+    #
+    # **`C` の中で定義した定数は `C::LIMIT` で読みます。** 名前が 1 つの
+    # 空間だったころは素の `LIMIT` で読めていたので、古いプログラムは
+    # 「代入が無い」の形でここに来ます。綴り間違いと区別が付くように、
+    # 候補があるときだけ添えます。
+    def scope_hint(missing, written)
+      hints = missing.filter_map do |name|
+        inside = written.grep(/::#{Regexp.escape(name)}\z/).uniq
+        "#{name} なら #{inside.join(' / ')}" unless inside.empty?
+      end
+      return "" if hints.empty?
+
+      "。**クラスの中で定義した定数は `クラス::定数` で読みます** " \
+        "(#{hints.join('、')})"
     end
 
     # `new` が引く initialize の名前 ID。定義されていなければ 0

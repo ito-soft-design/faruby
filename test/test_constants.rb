@@ -196,6 +196,61 @@ class TestConstants < Minitest::Test
     assert_equal [1, 2], [dm(sim, 0), dm(sim, 1)]
   end
 
+  # --- クラス付きの定数 (`C::LIMIT`) ---
+
+  # **これが入るまでは ERROR=31 (未知のオペコード) で止まっていました**
+  def test_クラスの定数を外から読める
+    sim = run_source("class C\n  LIMIT = 7\nend\n$DM0 = C::LIMIT\n")
+    assert_finished sim
+    assert_equal 7, dm(sim, 0)
+  end
+
+  # **クラスごとに別の枠であること。** 名前を 1 つの空間で分け合っていた
+  # ころは、2 つのクラスの同じ名前の定数が同じ枠に入っていました
+  def test_クラスごとに別の定数になる
+    sim = run_source(<<~RUBY)
+      class C
+        LIMIT = 1
+      end
+      class D
+        LIMIT = 2
+      end
+      $DM0 = C::LIMIT
+      $DM1 = D::LIMIT
+    RUBY
+    assert_finished sim
+    assert_equal [1, 2], [dm(sim, 0), dm(sim, 1)]
+  end
+
+  # 定義・クラスの中からの読み・外からの読みが同じ枠を指すこと
+  def test_中からの読みと外からの読みが同じ枠を指す
+    sim = run_source(<<~RUBY)
+      class C
+        LIMIT = 5
+        def read
+          LIMIT
+        end
+      end
+      $DM0 = C.new.read
+      $DM1 = C::LIMIT
+    RUBY
+    assert_finished sim
+    assert_equal [5, 5], [dm(sim, 0), dm(sim, 1)]
+  end
+
+  # 代入の側 (`OP_SETMCNST`)。**クラスは `R[a + 1]` に載ります**
+  def test_クラスの定数に外から代入できる
+    sim = run_source(<<~RUBY)
+      class C
+        LIMIT = 1
+      end
+      C::LIMIT = 9
+      $DM0 = C::LIMIT
+    RUBY
+    assert_finished sim
+    assert_equal 9, dm(sim, 0)
+  end
+
   # --- 止めるもの ---
 
   def test_トップレベルのクラス変数はコンパイル時に止まる
@@ -206,13 +261,33 @@ class TestConstants < Minitest::Test
     assert_match(/トップレベル/, e.message)
   end
 
-  # **実行時の「未知のオペコード 31」では遅すぎます**
-  def test_クラス付きの定数はコンパイル時に止まる
-    irep = compile("class C\n  LIMIT = 7\nend\n$DM0 = C::LIMIT\n")
+  # **クラスの外から素の名前では読めません。** 名前を 1 つの空間で分け
+  # 合っていたころは通っていたので、**古いプログラムがここに来ます。**
+  # 代入の無い定数として止め、正しい書き方を添えます
+  def test_クラスの中の定数を外から素の名前で読むと止まる
+    irep = compile("class C\n  LIMIT = 7\nend\n$DM0 = LIMIT\n")
     e = assert_raises(FaRuby::CodegenError) do
       FaRuby::PlcCodegen.new(irep).memory_image
     end
-    assert_match(/LIMIT/, e.message)
+    assert_match(/C::LIMIT/, e.message)
+  end
+
+  # 入れ子のクラスは未対応。**実行時の ERROR=31 では遅すぎます**
+  def test_入れ子のクラスの定数はコンパイル時に止まる
+    irep = compile("class A\n  class B\n    L = 1\n  end\nend\n$DM0 = A::B::L\n")
+    e = assert_raises(FaRuby::CodegenError) do
+      FaRuby::PlcCodegen.new(irep).memory_image
+    end
+    assert_match(/決まりません/, e.message)
+  end
+
+  # 変数ごしは相手のクラスが実行時にしか決まらない
+  def test_変数ごしの定数はコンパイル時に止まる
+    irep = compile("class C\n  L = 1\nend\nk = C\n$DM0 = k::L\n")
+    e = assert_raises(FaRuby::CodegenError) do
+      FaRuby::PlcCodegen.new(irep).memory_image
+    end
+    assert_match(/決まりません/, e.message)
   end
 
   # --- 枠の取り方 ---
@@ -262,5 +337,35 @@ class TestConstants < Minitest::Test
                    .map { |e| e[:z_offset] }.uniq
 
     assert_equal 2, addrs.size, "@@n が 1 つの枠を共有しています (#{addrs.inspect})"
+  end
+
+  # **クラス付きの定数も別のアドレスを取ること**
+  def test_クラスごとに別のアドレスを取る定数
+    irep = compile(<<~RUBY)
+      class C
+        LIMIT = 1
+      end
+      class D
+        LIMIT = 2
+      end
+      $DM0 = C::LIMIT
+      $DM1 = D::LIMIT
+    RUBY
+    codegen = FaRuby::PlcCodegen.new(irep)
+    codegen.memory_image
+    addrs = codegen.device_mappings.select { |e| e[:symbol].to_s.end_with?("::LIMIT") }
+                   .map { |e| e[:z_offset] }.uniq
+
+    assert_equal 2, addrs.size, "C::LIMIT と D::LIMIT が同じ枠です (#{addrs.inspect})"
+  end
+
+  # **畳む前の名前を表に残さないこと。** 残すと用途が決まらず、メソッド名
+  # として番号を 1 つ食います (`max_methods` を食う)
+  def test_畳んだ前の名前は表に残らない
+    irep = compile("class C\n  LIMIT = 7\nend\n$DM0 = C::LIMIT\n")
+    names = irep.symbols + irep.children.flat_map(&:symbols)
+
+    refute_includes names, "LIMIT", "畳む前の名前が残っています"
+    assert_includes names, "C::LIMIT"
   end
 end
