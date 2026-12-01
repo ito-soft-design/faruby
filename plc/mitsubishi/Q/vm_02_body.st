@@ -4570,15 +4570,6 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         END_IF;
         (* **述語は渡す値を種別で分けません。** R[0] の型タグで決まるので、 *)
         (* 種別が持つのは「ブロックの値をどう使うか」だけです *)
-        IF Z5 = 29 THEN
-          D5Z3 := 6;
-        END_IF;
-        IF Z5 = 30 THEN
-          D5Z3 := 7;
-        END_IF;
-        IF Z5 = 31 THEN
-          D5Z3 := 8;
-        END_IF;
         IF Z5 = 28 THEN
           (* Array.new はブロックの値を要素へ書く。渡すのは添字 *)
           D5Z3 := 9;
@@ -4668,21 +4659,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         (* 1 回も回らないとき。each / times / upto はレシーバがそのまま値になる *)
         (* **述語だけは答えを書きます。** 空の any? は false、all? と none? は *)
         (* true で、1 回も回らないのでフレームを積まずにここで決まります *)
-        IF Z5 = 29 THEN
-          (* any?: 空なら false *)
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 2;
-        END_IF;
-        IF Z5 = 30 THEN
-          (* all?: 空なら true *)
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
-        END_IF;
-        IF Z5 = 31 THEN
-          (* none?: 空なら true *)
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
-        END_IF;
+        VMDISPATCH := 0;
       END_IF;
 
     ELSIF VMCURRENTOPCODE = 52 THEN
@@ -4778,38 +4755,6 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
               VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
             END_IF;
-            VMPREDSTOP := 0;
-            IF D5Z3 >= 6 THEN
-              (* **鍵と Z の両方を分けます。** 鍵が同じだと「別の枝でアドレスを *)
-              (* 載せた」で生成器が止まり (ふつうの return も同じ場所を使う)、 *)
-              (* **Z が同じだと黙って後の方だけが残ります。** 既定は [:reg, :a] *)
-              (* 以外すべて Z2 なので、ここは Z1 を名指しします。Z1 はこの時点で *)
-              (* 命令の取り出しを終えていて空いています (Z3 はフレーム) *)
-              IF D5Z3 = 6 THEN
-                (* any?: ブロックの値が真なら打ち切って true を返す *)
-                IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 2 THEN
-                  VMSLOT[VMREGSLOT + 0].SLNUM := 1;
-                  VMSLOT[VMREGSLOT + 0].SLTAG := 3;
-                  VMPREDSTOP := 1;
-                END_IF;
-              END_IF;
-              IF D5Z3 = 7 THEN
-                (* all?: ブロックの値が偽なら打ち切って false を返す *)
-                IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 2 THEN
-                  VMSLOT[VMREGSLOT + 0].SLNUM := 0;
-                  VMSLOT[VMREGSLOT + 0].SLTAG := 2;
-                  VMPREDSTOP := 1;
-                END_IF;
-              END_IF;
-              IF D5Z3 = 8 THEN
-                (* none?: ブロックの値が真なら打ち切って false を返す *)
-                IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 2 THEN
-                  VMSLOT[VMREGSLOT + 0].SLNUM := 0;
-                  VMSLOT[VMREGSLOT + 0].SLTAG := 2;
-                  VMPREDSTOP := 1;
-                END_IF;
-              END_IF;
-            END_IF;
             VMTEMP32 := D6Z3;
             VMTEMP32HI := D7Z3;
             VMTEMP32L := VMTEMP32L + 1;
@@ -4819,12 +4764,6 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               VMTEMP32B := D8Z3;
               VMTEMP32BHI := D9Z3;
               VMTEMP32L := VMTEMP32BL;
-            END_IF;
-            IF VMPREDSTOP <> 0 THEN
-              (* 述語が答えを出した。残りは見ずに終わらせる *)
-              VMTEMP32B := D8Z3;
-              VMTEMP32BHI := D9Z3;
-              VMTEMP32L := VMTEMP32BL + 1;
             END_IF;
             VMTEMP32B := D8Z3;
             VMTEMP32BHI := D9Z3;
@@ -4892,25 +4831,6 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               (* 反復の終わり。R[0] にはレシーバが残っており、それが呼び出しの値になる *)
               (* **述語だけは R[0] を答えに書き換えます。** 打ち切ったときは *)
               (* predicate_decision が書いてあるので、尽きたときだけここで書く *)
-              IF VMPREDSTOP = 0 THEN
-                IF D5Z3 >= 6 THEN
-                  IF D5Z3 = 6 THEN
-                    (* any?: 尽きたら false *)
-                    VMSLOT[VMREGSLOT + 0].SLNUM := 0;
-                    VMSLOT[VMREGSLOT + 0].SLTAG := 2;
-                  END_IF;
-                  IF D5Z3 = 7 THEN
-                    (* all?: 尽きたら true *)
-                    VMSLOT[VMREGSLOT + 0].SLNUM := 1;
-                    VMSLOT[VMREGSLOT + 0].SLTAG := 3;
-                  END_IF;
-                  IF D5Z3 = 8 THEN
-                    (* none?: 尽きたら true *)
-                    VMSLOT[VMREGSLOT + 0].SLNUM := 1;
-                    VMSLOT[VMREGSLOT + 0].SLTAG := 3;
-                  END_IF;
-                END_IF;
-              END_IF;
               VMFRAMESP := VMFRAMESP - 1;
               (* 外した段がそのまま戻り先。減らした後なので top_frame_expr ではない *)
               Z3 := VMFRAMESP * 10 + 392 + Z9;

@@ -107,6 +107,25 @@ module FaRuby
       BLOCK_METHODS.select { |code| features.method?(METHOD_NAMES.fetch(code)) }
     end
 
+    # 述語 (any? / all? / none?) をこの機種に載せるか
+    #
+    # **1 つも無ければフレーム種別 6-8 は立ちません。** レシーバになる型
+    # (配列とハッシュ) ごと外した機種では、`OP_SEND` の枝が無いので種別を
+    # 書く場所がどこにもないからです (Q が今そうです)。
+    #
+    # **立たない種別を見る枝は OP_RETURN と反復にもあります。** そちらは
+    # メソッド番号で分かれていないので、`features` を見ないと残ります。
+    def predicates?
+      PREDICATE_METHODS.any? { |code| features.method?(METHOD_NAMES.fetch(code)) }
+    end
+
+    # 述語のフレーム種別を順に。**載せていなければ 1 つも出しません**
+    def each_predicate_kind(&)
+      return unless predicates?
+
+      MemoryLayout::PREDICATE_FRAME_KINDS.each(&)
+    end
+
     # この機種に載せる機能 (tools/features.rb)
     #
     # **外した型の枝は生成しません。** かさばっているのは命令そのもの
@@ -2436,9 +2455,11 @@ module FaRuby
         note "上限に合わせて必ず次の回へ入れる (添字は数えないので 0 のまま)"
         line "#{scratch32} = #{long_at(3, MemoryLayout::FRAME_LIMIT, secondary: true)}"
       end
-      if_("#{state(layout.pred_stop_addr)} <> 0") do
-        note "述語が答えを出した。残りは見ずに終わらせる"
-        line "#{scratch32} = #{long_at(3, MemoryLayout::FRAME_LIMIT, secondary: true)} + 1"
+      if predicates?
+        if_("#{state(layout.pred_stop_addr)} <> 0") do
+          note "述語が答えを出した。残りは見ずに終わらせる"
+          line "#{scratch32} = #{long_at(3, MemoryLayout::FRAME_LIMIT, secondary: true)} + 1"
+        end
       end
       if_else_block("#{scratch32} <= #{long_at(3, MemoryLayout::FRAME_LIMIT, secondary: true)}") do
         note "次の回。PC を 0 に戻し、ブロックの引数を更新するだけ"
@@ -2450,7 +2471,9 @@ module FaRuby
       note "反復の終わり。R[0] にはレシーバが残っており、それが呼び出しの値になる"
       note "**述語だけは R[0] を答えに書き換えます。** 打ち切ったときは"
       note "predicate_decision が書いてあるので、尽きたときだけここで書く"
-      if_("#{state(layout.pred_stop_addr)} = 0") { predicate_exhausted }
+      if predicates?
+        if_("#{state(layout.pred_stop_addr)} = 0") { predicate_exhausted }
+      end
       pop_frame
       end_block
     end
@@ -2479,6 +2502,8 @@ module FaRuby
     # 打ち切るときに R[0] (レシーバの位置) を答えで潰します。**もう要素を
     # 取り出さないので潰してよい**のが、ここで場所を増やさずに済む理由です。
     def predicate_decision(name)
+      return unless predicates?
+
       line "#{state(layout.pred_stop_addr)} = 0"
       if_("#{frame_kind} >= #{MemoryLayout::FRAME_KIND_ANY}") do
         note "**鍵と Z の両方を分けます。** 鍵が同じだと「別の枝でアドレスを"
@@ -2505,6 +2530,8 @@ module FaRuby
 
     # 最後まで打ち切られなかったときの答え。**止まったときの逆**
     def predicate_exhausted
+      return unless predicates?
+
       if_("#{frame_kind} >= #{MemoryLayout::FRAME_KIND_ANY}") do
         result = devices.reg_slot([:pred_done], "0", z: Z_SECONDARY)
         MemoryLayout::PREDICATE_RULES.each do |kind, (_stop_on_true, stopped)|
@@ -2680,7 +2707,7 @@ module FaRuby
       note "1 回も回らないとき。each / times / upto はレシーバがそのまま値になる"
       note "**述語だけは答えを書きます。** 空の any? は false、all? と none? は"
       note "true で、1 回も回らないのでフレームを積まずにここで決まります"
-      MemoryLayout::PREDICATE_FRAME_KINDS.each do |code, kind|
+      each_predicate_kind do |code, kind|
         stopped = MemoryLayout::PREDICATE_RULES.fetch(kind)[1]
         if_("Z5 = #{code}") do
           note "#{MemoryLayout::FRAME_KIND_NAMES.fetch(kind)}: 空なら #{!stopped}"
@@ -2802,7 +2829,7 @@ module FaRuby
       end
       note "**述語は渡す値を種別で分けません。** R[0] の型タグで決まるので、"
       note "種別が持つのは「ブロックの値をどう使うか」だけです"
-      MemoryLayout::PREDICATE_FRAME_KINDS.each do |code, kind|
+      each_predicate_kind do |code, kind|
         if_("Z5 = #{code}") { line "#{frame_kind} = #{kind}" }
       end
       unless identity
@@ -3472,7 +3499,7 @@ end
       if_else_block("#{dest.tag} = #{TT_HASH}") do
         hash_keys_into_z(dest)
         note "組は常に真。打ち切る値が真の側だけ、空かどうかで分かれる"
-        MemoryLayout::PREDICATE_FRAME_KINDS.each do |code, kind|
+        each_predicate_kind do |code, kind|
           stop_on_true, stopped = MemoryLayout::PREDICATE_RULES.fetch(kind)
           kind_name = MemoryLayout::FRAME_KIND_NAMES.fetch(kind)
           if_("Z5 = #{code}") do
@@ -3498,7 +3525,7 @@ end
         enter_iteration(name, argc_name, depth_code, identity: true)
       end
       note "空の配列。1 回も回らないのでここで答えが決まる"
-      MemoryLayout::PREDICATE_FRAME_KINDS.each do |code, kind|
+      each_predicate_kind do |code, kind|
         stopped = MemoryLayout::PREDICATE_RULES.fetch(kind)[1]
         if_("Z5 = #{code}") do
           note "#{MemoryLayout::FRAME_KIND_NAMES.fetch(kind)}: 空なら #{!stopped}"

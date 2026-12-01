@@ -114,6 +114,23 @@ class TestFeatures < Minitest::Test
     assert_includes source, "(* abs *)", "整数のメソッドは残る"
   end
 
+  # **述語の跡も残りません。** レシーバになる型を外すと `any?` / `all?` /
+  # `none?` も外れ、フレーム種別 6-8 を書く場所が無くなります。その種別を
+  # 見る枝は `OP_RETURN` と反復にもあり、**メソッド番号で分かれていないので
+  # `features` を見ないと残ります** (Q で 65 行の跡になっていました)。
+  def test_the_dropped_predicates_leave_no_frame_kind
+    cut = generate("Q", Features.new(arrays: false, hashes: false, strings: false))
+
+    # **行で突き合わせます。** 生成物そのものを assert に渡すと、失敗したとき
+    # 1 万行が画面に出て読めません
+    assert_empty cut.lines.grep(/\bVMPREDSTOP\b/), "打ち切りの旗が残っている"
+    assert_empty cut.lines.grep(/D5Z3 (=|>=) [678]\b/), "種別 6-8 を見る枝が残っている"
+
+    full = generate("Q", Features.all)
+    refute_empty full.lines.grep(/\bVMPREDSTOP\b/), "載せている機種では残ること"
+    refute_empty full.lines.grep(/D5Z3 (=|>=) [678]\b/), "載せている機種では残ること"
+  end
+
   # 分岐の対応が崩れていないこと (ST は END_IF の数で分かる)
   def test_the_generated_branches_stay_balanced
     source = generate("Q", Features.new(arrays: false, hashes: false, strings: false))
