@@ -9,6 +9,7 @@ require_relative "../disasm"
 require_relative "../plc_codegen"
 require_relative "../device_syntax"
 require_relative "../device_map"
+require_relative "../source_set"
 require_relative "../dialect"
 require_relative "../vm_constants"
 require_relative "../memory_layout"
@@ -117,12 +118,14 @@ module FaRuby
         end
         source = found
 
-        # **割り付け表はプログラムが指します** (`# devices:` 行)。
-        # 読めなければコンパイルまで進みません。書き間違いを転送前に止めます
+        # **割り付け表と分けたファイルはプログラムが指します**
+        # (`# devices:` 行と `# library:` 行)。読めなければコンパイルまで
+        # 進みません。書き間違いを転送前に止めます
         begin
           @device_map = DeviceMap.for_program(source)
           @device_syntax = nil
           device_syntax     # 表そのものの検査は機種が決まってから
+          sources = SourceSet.for_program(source)
         rescue CodegenError => e
           @device_map = nil
           @device_syntax = nil
@@ -131,9 +134,13 @@ module FaRuby
         end
 
         # mrbc でコンパイル
+        #
+        # **分けたファイルを並べて出します。** 宣言したのに入っていない形に
+        # 気づけるようにするためです (mrbc 自身は黙って飛ばします)
         mrb_path = source.sub(/\.rb$/, ".mrb")
         puts "Compiling: #{source}"
-        result = system(@config.mrbc_path, "-o", mrb_path, source)
+        puts "分けたファイル: #{sources[0..-2].map { |p| File.basename(p) }.join(', ')}" if sources.size > 1
+        result = system(@config.mrbc_path, "-o", mrb_path, *sources)
         unless result
           puts "ERROR: mrbc コンパイル失敗"
           return
@@ -454,7 +461,8 @@ module FaRuby
       def cmd_help(args)
         puts <<~HELP
           === faRuby Console ===
-          compile <file.rb>  mruby としてコンパイル (programs/ から探します)
+          compile <file.rb>  mruby としてコンパイル (programs/ から探します。
+                             `# library:` 行のファイルも一緒に渡します)
           load               コンパイル済みプログラムを PLC に書き込み
           run                VM を開始 (STATUS=1)
           instance [n]       操作対象のインスタンスを表示 / 切り替え

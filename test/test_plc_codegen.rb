@@ -743,6 +743,21 @@ end
     assert_includes error.message, "ERROR=3"
   end
 
+  # **`require` は mrbc を通ってしまいます。** 「`def` がどこにもありません」
+  # では何を直せばよいか分からないので、分け方を案内して止めます
+  def test_require_points_at_the_library_line
+    %w[require require_relative load].each do |name|
+      irep = build_irep(symbols: [name], instructions: send_self(0) + "\x69")
+
+      error = assert_raises(FaRuby::CodegenError) do
+        FaRuby::PlcCodegen.new(irep).validate!
+      end
+
+      assert_includes error.message, "#{name} は使えません"
+      assert_includes error.message, "`# library:` 行"
+    end
+  end
+
   # 同じ名前に def があれば通る
   def test_a_defined_method_passes
     irep = build_irep(symbols: %w[write_outputs],

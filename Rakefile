@@ -246,6 +246,13 @@ namespace :i8080 do
     FaRuby::Config.new.mrbc_path
   end
 
+  # **分けたファイルも一緒に渡します** (`# library:` 行)。mruby に `require`
+  # は無いので、mrbc に並べて渡すのが唯一の分け方です (tools/source_set.rb)
+  sources = lambda do |src|
+    require_relative "tools/source_set"
+    FaRuby::SourceSet.for_program(src)
+  end
+
   desc "Regenerate vm_constants.a80 from Ruby definitions"
   task :constants do
     require_relative "tools/i8080_constants_gen"
@@ -288,7 +295,7 @@ namespace :i8080 do
     # mrbc でコンパイル
     mrb = Tempfile.new(["faruby", ".mrb"])
     mrb.close
-    sh mrbc.call, "-o", mrb.path, src
+    sh mrbc.call, "-o", mrb.path, *sources.call(src)
 
     # 結合 HEX を生成
     mrb_data = File.binread(mrb.path)
@@ -324,7 +331,7 @@ namespace :i8080 do
 
     mrb = Tempfile.new(["faruby", ".mrb"])
     mrb.close
-    sh mrbc.call, "-o", mrb.path, src
+    sh mrbc.call, "-o", mrb.path, *sources.call(src)
 
     mrb_data = File.binread(mrb.path)
     hex_gen = FaRuby::I8080BytecodeHex.new(mrb_data)
@@ -354,7 +361,7 @@ namespace :i8080 do
     # mrbc でコンパイル
     mrb = Tempfile.new(["faruby", ".mrb"])
     mrb.close
-    sh mrbc.call, "-o", mrb.path, src
+    sh mrbc.call, "-o", mrb.path, *sources.call(src)
 
     # 結合 HEX を生成
     mrb_data = File.binread(mrb.path)

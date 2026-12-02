@@ -307,10 +307,32 @@ OP_RETURN_CODE =
       missing = called.keys - defined_names
       return if missing.empty?
 
+      # **ファイルを読もうとしている呼び出しは先に見ます。** 「`def` が
+      # どこにもありません」では何を直せばよいか分かりません
+      check_load_methods(missing)
+
       raise CodegenError,
             "定義されていないメソッドを呼んでいます (#{missing.join(', ')})。" \
             "**`def` がどこにもありません。** 綴りを確かめてください " \
             "(実行すると ERROR=3 で止まります)"
+    end
+
+    # ファイルを読み込もうとしている呼び出し
+    #
+    # **mruby に `require` はありません。** mrbc は通してしまうので、ここまで
+    # 来て「定義されていないメソッド」になります。分け方そのものは用意して
+    # あるので、文面で案内します (tools/source_set.rb)
+    LOAD_METHODS = %w[require require_relative load].freeze
+
+    def check_load_methods(missing)
+      found = missing & LOAD_METHODS
+      return if found.empty?
+
+      raise CodegenError,
+            "#{found.join(' / ')} は使えません。" \
+            "**mruby にファイルの読み込みはありません。** 分けたファイルは" \
+            "プログラムの先頭の `# library:` 行に並べてください " \
+            "(README.md の「プログラムを分ける」)"
     end
 
     # 変数の読み書きの命令。どれもオペランド b が名前
