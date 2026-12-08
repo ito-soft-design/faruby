@@ -9,15 +9,15 @@ FaRuby.devices do
   map "stop_btn",      "M1001"
   map "emg_stop_btn",  "M1002"   # b 接点。押されていないとき ON
   map "work_sen",      "M1003"
-  map "cyl_move_sen",  "M1004"
-  map "cyl_ret_sen",   "M1005"
+  ref "cyl_mov_sen",   "M1004"   # ハンドル (オブジェクトに渡す)
+  ref "cyl_ret_sen",   "M1005"
   map "reset_btn",     "M1006"
 
   # --- 出力 ---
   map "conv_1_out",    "Y0"
   map "conv_2_out",    "Y1"
-  map "cyl_move_out",  "Y2"
-  map "cyl_ret_out",   "Y3"
+  ref "cyl_mov_out",   "Y2"   # ハンドル
+  ref "cyl_ret_out",   "Y3"
   map "run_lamp",      "Y4"
   map "stop_lamp",     "Y5"
   map "emg_stop_lamp", "Y6"
