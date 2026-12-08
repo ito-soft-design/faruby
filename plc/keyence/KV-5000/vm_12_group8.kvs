@@ -29,6 +29,15 @@ IF EM54:Z9 <= 105 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM8:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      IF EM72:Z9 <> 0 THEN
+        ' OP_EXT2: b は 2 バイト (上位が先)
+        Z3 = EM8:Z9
+        Z1 = EM0:Z9 + EM33:Z9
+        Z4 = ZF98304:Z1
+        EM0:Z9 = EM0:Z9 + 1
+        EM8:Z9 = Z3 * 256 + Z4
+      END IF
+      EM72:Z9 = 0
       ' 実行中の irep の最初の子の番号に、親から見た子の番号を足す
       Z3 = EM30:Z9 * 8 + EM38:Z9
       Z4 = Z3 + 5
@@ -47,7 +56,7 @@ IF EM54:Z9 <= 105 THEN
         BREAK
       END IF
       ' 戻り先を積む
-      Z3 = EM31:Z9 * 10 + 392 + Z9
+      Z3 = EM31:Z9 * 10 + 396 + Z9
       EM0:Z3 = EM0:Z9
       EM1:Z3 = EM30:Z9
       EM2:Z3 = EM32:Z9
@@ -68,7 +77,7 @@ IF EM54:Z9 <= 105 THEN
       EM11:Z9 = ZF98308:Z1
       ' レジスタ窓が領域からはみ出さないこと
       EM16:Z9 = EM32:Z9 + EM11:Z9 * 4
-      IF EM16:Z9 > 392 THEN
+      IF EM16:Z9 > 396 THEN
         EM1:Z9 = 3
         EM2:Z9 = 5
         BREAK
@@ -83,6 +92,15 @@ IF EM54:Z9 <= 105 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM8:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      IF EM72:Z9 <> 0 THEN
+        ' OP_EXT2: b は 2 バイト (上位が先)
+        Z3 = EM8:Z9
+        Z1 = EM0:Z9 + EM33:Z9
+        Z4 = ZF98304:Z1
+        EM0:Z9 = EM0:Z9 + 1
+        EM8:Z9 = Z3 * 256 + Z4
+      END IF
+      EM72:Z9 = 0
       ' シンボル表参照 (4ワード/エントリ)
       Z3 = EM8:Z9 * 4 + EM35:Z9
       Z5 = ZF98304:Z3   ' メソッド番号
@@ -119,12 +137,12 @@ IF EM54:Z9 <= 105 THEN
       IF EM0:Z1 = 10 THEN
         ' オブジェクトは見出しのクラス番号。値は スロット + 1 (0 は main)
         IF EM1:Z1 <> 0 THEN
-          Z6 = (EM1:Z1 - 1) * 52 + 2008 + Z9
+          Z6 = (EM1:Z1 - 1) * 52 + 2012 + Z9
           Z6 = EM0:Z6
         END IF
       END IF
       Z6 = Z6 * 32
-      Z3 = Z6 + Z5 + 552 + Z9
+      Z3 = Z6 + Z5 + 556 + Z9
       EM0:Z3 = EM1:Z2
       ' OP_DEF の戻り値はメソッド名の Symbol。トップレベルでは捨てられる
       EM1.L:Z1 = EM8:Z9
@@ -135,14 +153,22 @@ IF EM54:Z9 <= 105 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM7:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      EM72:Z9 = 0
       ' 定義先は self。クラス本体ではそのクラス、トップレベルでは main
       Z3 = 0 + EM32:Z9 + Z9
       Z1 = EM7:Z9 * 4 + EM32:Z9 + Z9
       EM1.L:Z1 = EM1.L:Z3
       EM0:Z1 = EM0:Z3
 
+    ELSE IF EM6:Z9 = 103 THEN
+      ' OP_EXT2 (Z): 次の命令のオペランド b を 2 バイトで読む
+      EM72:Z9 = 0
+      ' 次の命令の b は 2 バイト (mruby の OP_EXT2)
+      EM72:Z9 = 1
+
     ELSE IF EM6:Z9 = 105 THEN
       ' OP_STOP (Z): VM 停止
+      EM72:Z9 = 0
       EM1:Z9 = 2
       BREAK
 

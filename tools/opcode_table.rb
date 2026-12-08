@@ -562,6 +562,18 @@ module FaRuby
         end
       end
 
+      # 次の命令のオペランド b を 2 バイトで読む
+      #
+      # **mruby は b が 255 を超えるとこれを前に置きます** (実測: 256 個目の
+      # 名前から)。旗を立てるだけで、取り込みが次の命令で見ます。
+      #
+      # **`OP_EXT1` / `OP_EXT3` は実装しません。** あちらが広げる a は
+      # レジスタ番号で、`max_regs` (既定 80) を超える形は faRuby では
+      # 作れないためです。来たら「未知のオペコード」で止まります。
+      defs << OpcodeDef.new(0x67, "次の命令のオペランド b を 2 バイトで読む") do |vm|
+        vm.set_ext2
+      end
+
       defs << OpcodeDef.new(0x69, "VM 停止") do |vm|
         vm.vm_finish
       end

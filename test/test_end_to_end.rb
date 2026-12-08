@@ -956,6 +956,28 @@ end
     assert_equal 2, dm.read_s16(108)
   end
 
+  # === 名前が 256 を超える (OP_EXT2) ===
+
+  # **1 つの irep が 256 個を超える名前を持てること**
+  #
+  # mruby はオペランド b が 255 を超えると前置命令 `OP_EXT2` を出して b を
+  # 2 バイトにします (実測: 256 個目の `$v256 = 256` から)。VM が旗を見て
+  # 2 バイト目を読むので、**名前の 256 の壁はありません**。残る上限は
+  # シンボル表の大きさ (`max_symbols`) だけです。
+  #
+  # **ここを通さないと、256 個目から静かに壊れます** — 1 バイトで読むと
+  # 以降の命令の切れ目が全部ずれます。
+  def test_more_than_256_names_in_one_irep
+    source = (1..280).map { |i| "$v#{i} = #{i}" }.join("\n")
+    source += "\n$DM100 = $v256\n$DM101 = $v279 + $v280\n"
+    result = compile_and_run(source)
+    dm = result[:sim].devices[FaRuby::VmConstants::DEVICE_TYPE_DM]
+
+    assert_operator result[:irep].symbols.size, :>, 256, "1 つの irep の名前"
+    assert_equal 256, dm.read_s16(100), "256 個目より後の名前も読める"
+    assert_equal 559, dm.read_s16(101), "読んで足せる"
+  end
+
   # === デバイスの割り付け ===
 
   # **割り付けた名前が実デバイスに届くこと。** mrbc から通して確かめます
@@ -1000,6 +1022,130 @@ end
 
     assert_equal [11, 1, 2, 3, 4, 5, 6, 84], (1100..1107).map { |a| dm.read_s16(a) }
     assert_equal 84, dm.read_s16(1200)
+  end
+
+  # **オブジェクトごとに別のデバイスを割り付けられること**
+  #
+  # 幅を付けた名前は住所ではなく**ハンドル** (`TT_DEVICE`) になるので、`@` に
+  # 持たせられます。インスタンス変数はオブジェクトごとに別なので、同じクラスから
+  # 作った 2 台が別のデバイスを叩きます。**VM には足すものがありません。**
+  #
+  # 表に平らな名前で載せると 1 本のデバイスになり、2 台で押し合います
+  # (下の test_a_flat_mapped_name_is_shared_by_every_instance)。
+  def test_two_objects_drive_different_devices
+    syntax = FaRuby::DeviceSyntax.new(
+      FaRuby::DeviceSet.keyence,
+      mapping: { "cyl1_out" => ["DM1300", 1], "cyl1_sen" => ["DM1310", 1],
+                 "cyl2_out" => ["DM1320", 1], "cyl2_sen" => ["DM1330", 1] }
+    )
+    result = compile_and_run(<<~RUBY, device_syntax: syntax)
+      class Cyl
+        def initialize(out, sen)
+          @out = out
+          @sen = sen
+        end
+
+        def out=(v)
+          @out[0] = v
+        end
+
+        def sen
+          @sen[0]
+        end
+      end
+
+      a = Cyl.new($cyl1_out, $cyl1_sen)
+      b = Cyl.new($cyl2_out, $cyl2_sen)
+
+      $cyl1_sen[0] = 7
+      $cyl2_sen[0] = 9
+
+      a.out = 11
+      b.out = 22
+
+      $DM1200 = a.sen
+      $DM1201 = b.sen
+    RUBY
+    dm = result[:sim].devices[FaRuby::VmConstants::DEVICE_TYPE_DM]
+
+    assert_equal 11, dm.read_s16(1300), "1 台目の出力"
+    assert_equal 22, dm.read_s16(1320), "2 台目の出力"
+    assert_equal [7, 9], [dm.read_s16(1200), dm.read_s16(1201)],
+                 "それぞれのセンサをメソッドの中から読む"
+  end
+
+  # **ビットデバイスのハンドルも持てること**
+  #
+  # **添字で 1 ビットを読む形 (`@bit[0]`) はここだけが通り道です。** 書き込みと
+  # 幅サフィックス付きの読み (`$MRL[64]`) は前から通っていましたが、1 ビットの
+  # 読みは生成コードの作りだけが根拠でした。
+  def test_an_object_holds_a_bit_device_handle
+    syntax = FaRuby::DeviceSyntax.new(
+      FaRuby::DeviceSet.keyence,
+      mapping: { "lamp1" => ["MR100", 1], "lamp2" => ["MR200", 1] }
+    )
+    result = compile_and_run(<<~RUBY, device_syntax: syntax)
+      class Lamp
+        def initialize(bit)
+          @bit = bit
+        end
+
+        def on
+          @bit[0] = true
+        end
+
+        def on?
+          @bit[0]
+        end
+      end
+
+      a = Lamp.new($lamp1)
+      b = Lamp.new($lamp2)
+      a.on
+
+      $DM1210 = a.on? ? 1 : 0
+      $DM1211 = b.on? ? 1 : 0
+    RUBY
+    mr = result[:sim].devices[FaRuby::VmConstants::DEVICE_TYPE_MR]
+    dm = result[:sim].devices[FaRuby::VmConstants::DEVICE_TYPE_DM]
+
+    # MR100 は番号 16、MR200 は 32 (チャンネル × 16 + ビット)
+    assert_equal 1, mr.read_u16(16), "1 台目を点けた"
+    assert_equal 0, mr.read_u16(32), "2 台目は点いていない"
+    assert_equal [1, 0], [dm.read_s16(1210), dm.read_s16(1211)],
+                 "添字で 1 ビットを読む"
+  end
+
+  # **平らな名前は 1 本のデバイスです。** インスタンスをまたいで共有します
+  #
+  # 名前からデバイスを引くのはオブジェクトごとの割り当てより先なので
+  # (`PlcCodegen#symbol_mapping`)、クラスの中の `@shared` も同じ 1 本を
+  # 指します。**2 台で分けたいときはハンドルを渡します** (上)。
+  def test_a_flat_mapped_name_is_shared_by_every_instance
+    syntax = FaRuby::DeviceSyntax.new(FaRuby::DeviceSet.keyence,
+                                      mapping: { "shared" => "DM1340" })
+    result = compile_and_run(<<~RUBY, device_syntax: syntax)
+      class Box
+        def put(v)
+          @shared = v
+        end
+
+        def get
+          @shared
+        end
+      end
+
+      a = Box.new
+      b = Box.new
+      a.put(3)
+      b.put(9)
+
+      $DM1220 = a.get
+    RUBY
+    dm = result[:sim].devices[FaRuby::VmConstants::DEVICE_TYPE_DM]
+
+    assert_equal 9, dm.read_s16(1340), "後に書いた方が残る"
+    assert_equal 9, dm.read_s16(1220), "1 台目から読んでも同じ 1 本"
   end
 
   # **範囲の外は止まりません。** 今のところ隣のデバイスを書きます

@@ -69,7 +69,7 @@ module FaRuby
     # 「ブロック先頭からのワード数 / SLOT_WORDS」で求めるため、4 の倍数から
     # ずれると指す先が手前のスロットに落ちます。KV はアドレスで直に指すので
     # 気づけません (実機で 1 度やりました。doc/melsec.md)。
-    VM_STATE_WORDS = 72
+    VM_STATE_WORDS = 76
 
     # --- 固定領域 ---
     #
@@ -488,6 +488,18 @@ module FaRuby
     OFFSET_CLOCK_100MS      = 64  # 値スロット (64-67)
     OFFSET_CLOCK_1S         = 68  # 値スロット (68-71)
 
+    # `OP_EXT2` の旗 (0 = 次の命令のオペランド b は 1 バイト)
+    #
+    # **mruby は b が 255 を超えると前置命令 `OP_EXT2` を出します** (実測:
+    # 256 個目の名前から)。旗を立てた次の命令だけ b を 2 バイトで読みます。
+    # 取り込みが読み終わったところで落とすので、持ち越しません。
+    #
+    # **VM 状態は SLOT_WORDS の倍数で終わらせます。** 次に来るレジスタ
+    # スタックは値スロットの配列で、三菱は添字を「ワード数 / SLOT_WORDS」で
+    # 求めるためです。1 ワードだけ足すと 73 になってずれるので、72-75 の
+    # 4 ワードを取り、3 ワードは次の旗のために空けておきます
+    OFFSET_EXT2             = 72
+
     # 周期 (ミリ秒) => VM 状態の中の位置
     #
     # **周期が鍵です。** 方言 (dialect) が機種ごとのデバイス番号を同じ鍵で
@@ -790,6 +802,7 @@ module FaRuby
     # 振り分け用のオペコード番号 (インスタンスごと)
     def dispatch_addr = vm_state_base + OFFSET_DISPATCH
     def pred_stop_addr = vm_state_base + OFFSET_PRED_STOP
+    def ext2_addr      = vm_state_base + OFFSET_EXT2
 
     # --- ブロック内オフセット ---
 
@@ -916,11 +929,36 @@ module FaRuby
 
       # **オフセットはインデックスレジスタに載せます。** 基点はリテラルなので
       # バンクをまたいでも構いませんが、ここは 16 ビットに収めます
-      return if fixed_last_addr <= MAX_FIXED_OFFSET
+      if fixed_last_addr > MAX_FIXED_OFFSET
+        raise LayoutError, "固定領域が大きすぎます " \
+                           "(先頭から #{fixed_last_addr} ワード目 > #{MAX_FIXED_OFFSET})。" \
+                           "**インデックスレジスタが 16 ビットです**"
+      end
 
-      raise LayoutError, "固定領域が大きすぎます " \
-                         "(先頭から #{fixed_last_addr} ワード目 > #{MAX_FIXED_OFFSET})。" \
-                         "**インデックスレジスタが 16 ビットです**"
+      validate_fixed_device!
+    end
+
+    # 固定領域がデバイスの外に出ていないか
+    #
+    # **ZF は 4 バンク (131072 ワード) で終わりです。** 基点はリテラルなので
+    # 16 ビットの検査では引っ掛からず、いままでは `ZF131072` 以降を黙って
+    # 出していました (1 インスタンス 32768 ワードで 2 台にすると起きる)。
+    #
+    # ZR (三菱) の容量はファイルレジスタ設定で変わり、ホストからは分からない
+    # ので見ません。**符号付き INT の上限は機種側で見ます**
+    # (`tools/devices.rb` の MelsecDevices)。
+    def validate_fixed_device!
+      return unless fixed_device_name == FIXED_DEVICE_NAME
+
+      last = fixed_host_addr(fixed_last_addr)
+      limit = FIXED_BANK_SIZE * 4 - 1
+      return if last <= limit
+
+      raise LayoutError, "固定領域が #{fixed_device_name} の外に出ます " \
+                         "(#{fixed_device_name}#{last} > #{fixed_device_name}#{limit})。" \
+                         "**#{fixed_device_name} は #{FIXED_BANK_SIZE} ワード × 4 バンクです** " \
+                         "(fixed_bank #{fixed_bank} / 1 インスタンス #{fixed_instance_size} ワード × " \
+                         "#{instances})"
     end
   end
 end

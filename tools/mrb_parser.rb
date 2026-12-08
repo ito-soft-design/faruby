@@ -133,20 +133,17 @@ module FaRuby
     # KV Studio の上限に近づきます。
     def rewrite_index_sends(irep)
       bytes = irep.instructions.b.bytes
-      pc = 0
-      while pc < bytes.size
-        info = OpcodeTable::MRUBY_OPCODES[bytes[pc]]
-        break unless info   # 知らない命令。長さが分からないのでここで止める
+      each_instruction(bytes) do |pc, op, wide|
+        # **b が 2 バイトのものは触りません** (OP_EXT2 の次)
+        next if wide
 
         # OP_SEND は a=レシーバ、b=シンボル、c=引数の数
-        if bytes[pc] == OP_SEND &&
-           (target = index_opcode_for(irep.symbols[bytes[pc + 2]], bytes[pc + 3]))
-          bytes[pc]     = target       # a (pc + 1) はそのまま使える
-          bytes[pc + 2] = OP_NOP
-          bytes[pc + 3] = OP_NOP
-        end
+        next unless op == OP_SEND
+        next unless (target = index_opcode_for(irep.symbols[bytes[pc + 2]], bytes[pc + 3]))
 
-        pc += 1 + OpcodeTable::FORMAT_SIZES.fetch(info[1], 0)
+        bytes[pc]     = target       # a (pc + 1) はそのまま使える
+        bytes[pc + 2] = OP_NOP
+        bytes[pc + 3] = OP_NOP
       end
       irep.instructions = bytes.pack("C*")
       irep.children.each { |child| rewrite_index_sends(child) }
@@ -156,6 +153,8 @@ module FaRuby
     OP_GETIDX = 0x23
     OP_SETIDX = 0x24
     OP_SEND   = 0x2F
+    # オペランド b を 2 バイトにする前置命令 (mruby)
+    OP_EXT2   = 0x67
 
     def index_opcode_for(symbol, argc)
       return OP_GETIDX if symbol == "[]" && argc == 1
@@ -221,7 +220,11 @@ module FaRuby
       kept = Hash.new(0) # シンボル番号 => 畳まないままの参照の数
       in_register = {}
 
-      each_instruction(bytes) do |pc, op|
+      each_instruction(bytes) do |pc, op, wide|
+        # **b が 2 バイトのものは触りません** (`OP_EXT2` の次)。1 バイトの枠に
+        # 畳めないので、畳めなかった形として `check_scoped_constants` が拾います
+        next if wide
+
         a = bytes[pc + 1]
         # **オペランドが 1 つの命令もあります** (`OP_STOP` など)。
         # 末尾では `pc + 2` が無いので、名前を引く前に見ます
@@ -306,7 +309,9 @@ module FaRuby
       bodies = {}
       in_register = {}
       bytes = irep.instructions.b.bytes
-      each_instruction(bytes) do |pc, op|
+      each_instruction(bytes) do |pc, op, wide|
+        next if wide   # b が 2 バイト。名前を 1 バイトでは引けません
+
         a = bytes[pc + 1]
         case op
         when OP_CLASS then in_register[a] = irep.symbols[bytes[pc + 2]]
@@ -323,8 +328,8 @@ module FaRuby
     def constants_assigned_in(irep)
       bytes = irep.instructions.b.bytes
       names = []
-      each_instruction(bytes) do |pc, op|
-        names << irep.symbols[bytes[pc + 2]] if op == OP_SETCONST
+      each_instruction(bytes) do |pc, op, wide|
+        names << irep.symbols[bytes[pc + 2]] if op == OP_SETCONST && !wide
       end
       bodies = class_bodies(irep)
       irep.children.each_with_index do |child, i|
@@ -334,15 +339,30 @@ module FaRuby
     end
 
     # 命令を 1 つずつ渡す。**長さは format から引きます**
+    # 命令を順に渡す。3 つ目は **b が 2 バイトか** (`OP_EXT2` の次)
+    #
+    # **長さを間違えると以降が全部ずれます。** mruby は b が 255 を超えると
+    # `OP_EXT2` を前に置き、その命令だけ 1 バイト長くなります。書き換える側は
+    # `wide` の命令に手を出しません — 1 バイトの枠に畳めないためです
     def each_instruction(bytes)
       pc = 0
+      wide = false
       while pc < bytes.size
-        info = OpcodeTable::MRUBY_OPCODES[bytes[pc]]
+        op = bytes[pc]
+        info = OpcodeTable::MRUBY_OPCODES[op]
         break unless info # 知らない命令。長さが分からないのでここで止める
 
-        yield pc, bytes[pc]
-        pc += 1 + OpcodeTable::FORMAT_SIZES.fetch(info[1], 0)
+        yield pc, op, wide
+        pc += 1 + OpcodeTable::FORMAT_SIZES.fetch(info[1], 0) +
+              (wide ? wide_extra(info[1]) : 0)
+        wide = op == OP_EXT2
       end
+    end
+
+    # `OP_EXT2` が付いたときに増えるバイト数 (b が 1 バイトの形式だけ)
+    def wide_extra(format)
+      sizes = OpcodeTable::FORMAT_OPERANDS.fetch(format, [])
+      sizes.size >= 2 && sizes[1] == 1 ? 1 : 0
     end
 
     def parse_header

@@ -1994,12 +1994,23 @@ module FaRuby
     end
 
     # 命令形式に従ってオペランドを読む
+    #
+    # **b だけは `OP_EXT2` の旗を見ます** (生成スクリプトと同じ)。mruby は
+    # b が 255 を超えると前置命令を出すので、そのときだけ 2 バイト読みます。
+    # 読み終わったら旗を落とします
     def fetch_operands(sizes)
       names = %i[a b c]
-      sizes.each_with_index.to_h do |bytes, i|
-        [names[i], bytes == 1 ? fetch_byte : fetch_uint(bytes)]
+      values = sizes.each_with_index.to_h do |bytes, i|
+        width = bytes == 1 && i == 1 && ext2? ? 2 : bytes
+        [names[i], width == 1 ? fetch_byte : fetch_uint(width)]
       end
+      @em.write_u16(layout.ext2_addr, 0)
+      values
     end
+
+    def ext2? = @em.read_u16(layout.ext2_addr) != 0
+
+    def set_ext2 = @em.write_u16(layout.ext2_addr, 1)
 
     private
 

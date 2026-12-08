@@ -29,6 +29,15 @@ IF EM54:Z9 <= 39 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM8:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      IF EM72:Z9 <> 0 THEN
+        ' OP_EXT2: b は 2 バイト (上位が先)
+        Z3 = EM8:Z9
+        Z1 = EM0:Z9 + EM33:Z9
+        Z4 = ZF98304:Z1
+        EM0:Z9 = EM0:Z9 + 1
+        EM8:Z9 = Z3 * 256 + Z4
+      END IF
+      EM72:Z9 = 0
       ' シンボル表参照 (4ワード/エントリ)
       Z3 = EM8:Z9 * 4 + EM35:Z9
       Z4 = Z3 + 1
@@ -71,6 +80,15 @@ IF EM54:Z9 <= 39 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM8:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      IF EM72:Z9 <> 0 THEN
+        ' OP_EXT2: b は 2 バイト (上位が先)
+        Z3 = EM8:Z9
+        Z1 = EM0:Z9 + EM33:Z9
+        Z4 = ZF98304:Z1
+        EM0:Z9 = EM0:Z9 + 1
+        EM8:Z9 = Z3 * 256 + Z4
+      END IF
+      EM72:Z9 = 0
       ' シンボル表参照 (4ワード/エントリ)
       Z3 = EM8:Z9 * 4 + EM35:Z9
       Z4 = Z3 + 1
@@ -103,9 +121,18 @@ IF EM54:Z9 <= 39 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM8:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      IF EM72:Z9 <> 0 THEN
+        ' OP_EXT2: b は 2 バイト (上位が先)
+        Z3 = EM8:Z9
+        Z1 = EM0:Z9 + EM33:Z9
+        Z4 = ZF98304:Z1
+        EM0:Z9 = EM0:Z9 + 1
+        EM8:Z9 = Z3 * 256 + Z4
+      END IF
       Z1 = EM0:Z9 + EM33:Z9
       EM9:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      EM72:Z9 = 0
       IF EM31:Z9 = 0 THEN
         ' トップレベルには外側が無い
         EM1:Z9 = 3
@@ -113,7 +140,7 @@ IF EM54:Z9 <= 39 THEN
         BREAK
       END IF
       ' 定義元のフレームを c 段たどる
-      Z3 = (EM31:Z9 - 1) * 10 + 392 + Z9
+      Z3 = (EM31:Z9 - 1) * 10 + 396 + Z9
       Z4 = EM4:Z3
       EM16:Z9 = 0   ' 鎖が尽きた印
       IF EM9:Z9 > 0 THEN
@@ -121,7 +148,7 @@ IF EM54:Z9 <= 39 THEN
           IF Z4 = 65535 THEN
             EM16:Z9 = 1
           ELSE
-            Z3 = Z4 * 10 + 392 + Z9
+            Z3 = Z4 * 10 + 396 + Z9
             Z4 = EM4:Z3
           END IF
         NEXT
@@ -133,9 +160,9 @@ IF EM54:Z9 <= 39 THEN
         BREAK
       END IF
       ' たどり着いたフレームのレジスタ窓。FRAME_NONE ならトップレベル
-      Z6 = 72
+      Z6 = 76
       IF Z4 <> 65535 THEN
-        Z3 = Z4 * 10 + 392 + Z9
+        Z3 = Z4 * 10 + 396 + Z9
         Z6 = EM3:Z3
       END IF
       Z3 = EM8:Z9 * 4 + Z6 + Z9
@@ -151,9 +178,18 @@ IF EM54:Z9 <= 39 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM8:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      IF EM72:Z9 <> 0 THEN
+        ' OP_EXT2: b は 2 バイト (上位が先)
+        Z3 = EM8:Z9
+        Z1 = EM0:Z9 + EM33:Z9
+        Z4 = ZF98304:Z1
+        EM0:Z9 = EM0:Z9 + 1
+        EM8:Z9 = Z3 * 256 + Z4
+      END IF
       Z1 = EM0:Z9 + EM33:Z9
       EM9:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      EM72:Z9 = 0
       Z1 = EM7:Z9 * 4 + EM32:Z9 + Z9
       IF EM31:Z9 = 0 THEN
         ' トップレベルには外側が無い
@@ -162,7 +198,7 @@ IF EM54:Z9 <= 39 THEN
         BREAK
       END IF
       ' 定義元のフレームを c 段たどる
-      Z3 = (EM31:Z9 - 1) * 10 + 392 + Z9
+      Z3 = (EM31:Z9 - 1) * 10 + 396 + Z9
       Z4 = EM4:Z3
       EM16:Z9 = 0   ' 鎖が尽きた印
       IF EM9:Z9 > 0 THEN
@@ -170,7 +206,7 @@ IF EM54:Z9 <= 39 THEN
           IF Z4 = 65535 THEN
             EM16:Z9 = 1
           ELSE
-            Z3 = Z4 * 10 + 392 + Z9
+            Z3 = Z4 * 10 + 396 + Z9
             Z4 = EM4:Z3
           END IF
         NEXT
@@ -182,9 +218,9 @@ IF EM54:Z9 <= 39 THEN
         BREAK
       END IF
       ' たどり着いたフレームのレジスタ窓。FRAME_NONE ならトップレベル
-      Z6 = 72
+      Z6 = 76
       IF Z4 <> 65535 THEN
-        Z3 = Z4 * 10 + 392 + Z9
+        Z3 = Z4 * 10 + 396 + Z9
         Z6 = EM3:Z3
       END IF
       Z3 = EM8:Z9 * 4 + Z6 + Z9
@@ -196,6 +232,7 @@ IF EM54:Z9 <= 39 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM7:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      EM72:Z9 = 0
       Z1 = EM7:Z9 * 4 + EM32:Z9 + Z9
       Z2 = (EM7:Z9 + 1) * 4 + EM32:Z9 + Z9
       IF EM0:Z1 = 11 THEN
@@ -238,85 +275,85 @@ IF EM54:Z9 <= 39 THEN
           IF EM39:Z9 >= 32 THEN
             ' 順に渡すぶんは尽きた。前の走査が残した空き表から配る
             ' 空き表から配る。32 なら尽きた印
-            EM3673:Z9 = 32
+            EM3677:Z9 = 32
             ' アドレスを載せる Z を 1 本借りる
-            EM3677:Z9 = Z6
+            EM3681:Z9 = Z6
             ' しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする
-            IF EM3683:Z9 < 32 THEN
-              FOR EM3672:Z9 = EM3683:Z9 TO 31
+            IF EM3687:Z9 < 32 THEN
+              FOR EM3676:Z9 = EM3687:Z9 TO 31
                 ' 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す
-                Z6 = EM3672:Z9 * 52 + 2008 + Z9
+                Z6 = EM3676:Z9 * 52 + 2012 + Z9
                 ' **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に
-                IF (EM3673:Z9 >= 32) AND (EM1:Z6 = 0) THEN
-                  EM3673:Z9 = EM3672:Z9
+                IF (EM3677:Z9 >= 32) AND (EM1:Z6 = 0) THEN
+                  EM3677:Z9 = EM3676:Z9
                 END IF
               NEXT
             END IF
             ' しおりを次へ。見つからなければ上限の先 = 空き表は空
-            EM3683:Z9 = EM3673:Z9 + 1
+            EM3687:Z9 = EM3677:Z9 + 1
             ' 借りた Z を返す
-            Z6 = EM3677:Z9
-            IF EM3673:Z9 >= 32 THEN
+            Z6 = EM3681:Z9
+            IF EM3677:Z9 >= 32 THEN
               ' 空き表も尽きた。**ここで初めて走査する**
               ' --- 回収 (使い切ったときだけ走る) ---
               ' アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う
-              EM3677:Z9 = Z6
-              EM3678:Z9 = Z7
+              EM3681:Z9 = Z6
+              EM3682:Z9 = Z7
               ' 印と走査済みを消す
-              FOR EM3672:Z9 = 0 TO 31
-                Z6 = EM3672:Z9 * 52 + 2008 + Z9
+              FOR EM3676:Z9 = 0 TO 31
+                Z6 = EM3676:Z9 * 52 + 2012 + Z9
                 EM1:Z6 = 0
                 EM2:Z6 = 0
               NEXT
               ' ルート。レジスタ全 80 個と汎用グローバル 300 個
               ' **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている
-              FOR EM3672:Z9 = 0 TO 379
-                IF EM3672:Z9 < 80 THEN
-                  Z7 = EM3672:Z9 * 4 + 72 + Z9
+              FOR EM3676:Z9 = 0 TO 379
+                IF EM3676:Z9 < 80 THEN
+                  Z7 = EM3676:Z9 * 4 + 76 + Z9
                 ELSE
-                  Z7 = (EM3672:Z9 - 80) * 4 + 808 + Z9
+                  Z7 = (EM3676:Z9 - 80) * 4 + 812 + Z9
                 END IF
-                EM3674:Z9 = EM0:Z7
-                IF (EM3674:Z9 >= 7) AND (EM3674:Z9 <= 10) THEN
-                  IF EM3674:Z9 = 9 THEN
+                EM3678:Z9 = EM0:Z7
+                IF (EM3678:Z9 >= 7) AND (EM3678:Z9 <= 10) THEN
+                  IF EM3678:Z9 = 9 THEN
                     ' 鍵と値で 2 本。**どちらも配列として印を付ける。**
                     ' 中身が値スロットの並びで、読み方はふつうの配列と同じ
-                    Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                    Z6 = (EM1:Z7) * 52 + 2012 + Z9
                     IF EM1:Z6 = 0 THEN
                       EM1:Z6 = 8
-                      EM3676:Z9 = 1
+                      EM3680:Z9 = 1
                     END IF
-                    Z6 = (EM2:Z7) * 52 + 2008 + Z9
+                    Z6 = (EM2:Z7) * 52 + 2012 + Z9
                     IF EM1:Z6 = 0 THEN
                       EM1:Z6 = 8
-                      EM3676:Z9 = 1
+                      EM3680:Z9 = 1
                     END IF
-                  ELSE IF EM3674:Z9 = 10 THEN
+                  ELSE IF EM3678:Z9 = 10 THEN
                     ' **値は スロット + 1。** 0 は main でスロットを持たない
                     IF EM1:Z7 > 0 THEN
-                      Z6 = (EM1:Z7 - 1) * 52 + 2008 + Z9
+                      Z6 = (EM1:Z7 - 1) * 52 + 2012 + Z9
                       IF EM1:Z6 = 0 THEN
                         EM1:Z6 = 10
-                        EM3676:Z9 = 1
+                        EM3680:Z9 = 1
                       END IF
                     END IF
                   ELSE
                     ' 文字列と配列。値がそのままスロット番号
-                    Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                    Z6 = (EM1:Z7) * 52 + 2012 + Z9
                     IF EM1:Z6 = 0 THEN
-                      EM1:Z6 = EM3674:Z9
-                      EM3676:Z9 = 1
+                      EM1:Z6 = EM3678:Z9
+                      EM3680:Z9 = 1
                     END IF
                   END IF
                 END IF
               NEXT
               ' 確保してレジスタへ書くまでのスロット。**まだどこからも届かない**
               ' 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し
-              IF EM3675:Z9 > 0 THEN
-                Z6 = (EM3675:Z9 - 1) * 52 + 2008 + Z9
+              IF EM3679:Z9 > 0 THEN
+                Z6 = (EM3679:Z9 - 1) * 52 + 2012 + Z9
                 IF EM1:Z6 = 0 THEN
                   EM1:Z6 = 8
-                  EM3676:Z9 = 1
+                  EM3680:Z9 = 1
                 END IF
               END IF
               ' 到達性を伝播する。印の付いたスロットの中身も辿る
@@ -324,66 +361,66 @@ IF EM54:Z9 <= 39 THEN
               ' **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を
               ' 抜けるだけですが、エラーの BREAK と見分けが付かなくなります
               ' ルート走査で印が付いているので 1 周は回す
-              EM3676:Z9 = 1
-              FOR EM3679:Z9 = 0 TO 31
-                IF EM3676:Z9 <> 0 THEN
-                  EM3676:Z9 = 0
-                  FOR EM3672:Z9 = 0 TO 31
-                    Z6 = EM3672:Z9 * 52 + 2008 + Z9
+              EM3680:Z9 = 1
+              FOR EM3683:Z9 = 0 TO 31
+                IF EM3680:Z9 <> 0 THEN
+                  EM3680:Z9 = 0
+                  FOR EM3676:Z9 = 0 TO 31
+                    Z6 = EM3676:Z9 * 52 + 2012 + Z9
                     ' 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる
-                    EM3680:Z9 = Z6
-                    EM3674:Z9 = EM1:Z6
-                    IF EM3674:Z9 <> 0 THEN
+                    EM3684:Z9 = Z6
+                    EM3678:Z9 = EM1:Z6
+                    IF EM3678:Z9 <> 0 THEN
                       IF EM2:Z6 = 0 THEN
                         EM2:Z6 = 1
                         ' 文字列の中身はバイト列。辿らない
-                        IF EM3674:Z9 <> 7 THEN
-                          IF EM3674:Z9 = 10 THEN
+                        IF EM3678:Z9 <> 7 THEN
+                          IF EM3678:Z9 = 10 THEN
                             ' インスタンス変数は容量いっぱい使う
-                            EM3682:Z9 = 12
+                            EM3686:Z9 = 12
                           ELSE
                             ' 配列は要素数まで
-                            EM3682:Z9 = EM0:Z6
+                            EM3686:Z9 = EM0:Z6
                           END IF
                           ' **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと
                           ' して読むと、前に入っていた文字列のバイト列が型タグに見え、
                           ' プールの外へ印を書きに行くことがある
                           ' 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける
-                          IF EM3682:Z9 > 0 THEN
-                            EM3682:Z9 = EM3682:Z9 - 1
+                          IF EM3686:Z9 > 0 THEN
+                            EM3686:Z9 = EM3686:Z9 - 1
                             ' 要素は値スロットの並び。ルートと同じ手で印を付ける
-                            FOR EM3681:Z9 = 0 TO EM3682:Z9
-                              Z7 = EM3680:Z9 + 4 + EM3681:Z9 * 4
-                              EM3674:Z9 = EM0:Z7
-                              IF (EM3674:Z9 >= 7) AND (EM3674:Z9 <= 10) THEN
-                                IF EM3674:Z9 = 9 THEN
+                            FOR EM3685:Z9 = 0 TO EM3686:Z9
+                              Z7 = EM3684:Z9 + 4 + EM3685:Z9 * 4
+                              EM3678:Z9 = EM0:Z7
+                              IF (EM3678:Z9 >= 7) AND (EM3678:Z9 <= 10) THEN
+                                IF EM3678:Z9 = 9 THEN
                                   ' 鍵と値で 2 本。**どちらも配列として印を付ける。**
                                   ' 中身が値スロットの並びで、読み方はふつうの配列と同じ
-                                  Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                                  Z6 = (EM1:Z7) * 52 + 2012 + Z9
                                   IF EM1:Z6 = 0 THEN
                                     EM1:Z6 = 8
-                                    EM3676:Z9 = 1
+                                    EM3680:Z9 = 1
                                   END IF
-                                  Z6 = (EM2:Z7) * 52 + 2008 + Z9
+                                  Z6 = (EM2:Z7) * 52 + 2012 + Z9
                                   IF EM1:Z6 = 0 THEN
                                     EM1:Z6 = 8
-                                    EM3676:Z9 = 1
+                                    EM3680:Z9 = 1
                                   END IF
-                                ELSE IF EM3674:Z9 = 10 THEN
+                                ELSE IF EM3678:Z9 = 10 THEN
                                   ' **値は スロット + 1。** 0 は main でスロットを持たない
                                   IF EM1:Z7 > 0 THEN
-                                    Z6 = (EM1:Z7 - 1) * 52 + 2008 + Z9
+                                    Z6 = (EM1:Z7 - 1) * 52 + 2012 + Z9
                                     IF EM1:Z6 = 0 THEN
                                       EM1:Z6 = 10
-                                      EM3676:Z9 = 1
+                                      EM3680:Z9 = 1
                                     END IF
                                   END IF
                                 ELSE
                                   ' 文字列と配列。値がそのままスロット番号
-                                  Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                                  Z6 = (EM1:Z7) * 52 + 2012 + Z9
                                   IF EM1:Z6 = 0 THEN
-                                    EM1:Z6 = EM3674:Z9
-                                    EM3676:Z9 = 1
+                                    EM1:Z6 = EM3678:Z9
+                                    EM3680:Z9 = 1
                                   END IF
                                 END IF
                               END IF
@@ -396,30 +433,30 @@ IF EM54:Z9 <= 39 THEN
                 END IF
               NEXT
               ' **印はここから空き表になる。** しおりを先頭へ戻す
-              EM3683:Z9 = 0
+              EM3687:Z9 = 0
               ' 借りた Z を返す
-              Z6 = EM3677:Z9
-              Z7 = EM3678:Z9
+              Z6 = EM3681:Z9
+              Z7 = EM3682:Z9
               ' 空き表から配る。32 なら尽きた印
-              EM3673:Z9 = 32
+              EM3677:Z9 = 32
               ' アドレスを載せる Z を 1 本借りる
-              EM3677:Z9 = Z6
+              EM3681:Z9 = Z6
               ' しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする
-              IF EM3683:Z9 < 32 THEN
-                FOR EM3672:Z9 = EM3683:Z9 TO 31
+              IF EM3687:Z9 < 32 THEN
+                FOR EM3676:Z9 = EM3687:Z9 TO 31
                   ' 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す
-                  Z6 = EM3672:Z9 * 52 + 2008 + Z9
+                  Z6 = EM3676:Z9 * 52 + 2012 + Z9
                   ' **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に
-                  IF (EM3673:Z9 >= 32) AND (EM1:Z6 = 0) THEN
-                    EM3673:Z9 = EM3672:Z9
+                  IF (EM3677:Z9 >= 32) AND (EM1:Z6 = 0) THEN
+                    EM3677:Z9 = EM3676:Z9
                   END IF
                 NEXT
               END IF
               ' しおりを次へ。見つからなければ上限の先 = 空き表は空
-              EM3683:Z9 = EM3673:Z9 + 1
+              EM3687:Z9 = EM3677:Z9 + 1
               ' 借りた Z を返す
-              Z6 = EM3677:Z9
-              IF EM3673:Z9 >= 32 THEN
+              Z6 = EM3681:Z9
+              IF EM3677:Z9 >= 32 THEN
                 ' 全スロットが生きている。回収しても足りない
                 EM1:Z9 = 3
                 EM2:Z9 = 10
@@ -428,9 +465,9 @@ IF EM54:Z9 <= 39 THEN
             END IF
           ELSE
             ' まだ順に渡せる
-            EM3673:Z9 = EM39:Z9
+            EM3677:Z9 = EM39:Z9
           END IF
-          Z3 = EM3673:Z9 * 52 + 2008 + Z9
+          Z3 = EM3677:Z9 * 52 + 2012 + Z9
           EM0:Z3 = EM44:Z9
           ' ワード単位で写す。並びが同じなので詰め替えは要らない
           EM45:Z9 = EM44:Z9 + 1
@@ -461,10 +498,10 @@ IF EM54:Z9 <= 39 THEN
             Z7 = Z7 / 256
             EM0:Z4 = Z7 * 256
           END IF
-          EM1.L:Z1 = EM3673:Z9   ' スロット番号
+          EM1.L:Z1 = EM3677:Z9   ' スロット番号
           EM0:Z1 = 7
           ' 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない
-          IF EM3673:Z9 = EM39:Z9 THEN
+          IF EM3677:Z9 = EM39:Z9 THEN
             EM39:Z9 = EM39:Z9 + 1
           END IF
         ELSE
@@ -694,7 +731,7 @@ IF EM54:Z9 <= 39 THEN
       ELSE IF EM0:Z1 = 8 THEN
         ' スロットの見出し。R[a] を書き換える前に読む
         Z4 = EM1.L:Z1
-        Z4 = Z4 * 52 + 2008 + Z9
+        Z4 = Z4 * 52 + 2012 + Z9
         EM18.L:Z9 = EM0:Z4   ' 要素数
         ' 負の添字は後ろから数える (Ruby の a[-1] は最後の要素)
         EM16.L:Z9 = EM1.L:Z2
@@ -717,10 +754,10 @@ IF EM54:Z9 <= 39 THEN
       ELSE IF EM0:Z1 = 9 THEN
         ' 鍵の配列の見出し。R[a] を書き換える前に読む
         Z4 = EM1:Z1
-        Z4 = Z4 * 52 + 2008 + Z9
+        Z4 = Z4 * 52 + 2012 + Z9
         EM18.L:Z9 = EM0:Z4   ' 組の数
         Z5 = EM2:Z1   ' 値の配列
-        Z5 = Z5 * 52 + 2008 + Z9
+        Z5 = Z5 * 52 + 2012 + Z9
         ' 鍵を先頭から探す。一致は型と値の両方 (Ruby の eql? と同じ)
         EM16.L:Z9 = -1
         IF EM18.L:Z9 > 0 THEN
@@ -738,10 +775,10 @@ IF EM54:Z9 <= 39 THEN
                   EM46:Z9 = Z3
                   EM43:Z9 = 0
                   Z3 = EM1.L:Z7
-                  Z3 = Z3 * 52 + 2008 + Z9
+                  Z3 = Z3 * 52 + 2012 + Z9
                   EM44:Z9 = EM0:Z3   ' バイト数
                   Z3 = EM1.L:Z2
-                  Z3 = Z3 * 52 + 2008 + Z9
+                  Z3 = Z3 * 52 + 2012 + Z9
                   IF EM44:Z9 = EM0:Z3 THEN
                     ' バイト数が同じ。ここから中身を見る
                     EM43:Z9 = 1
@@ -751,11 +788,11 @@ IF EM54:Z9 <= 39 THEN
                       EM45:Z9 = EM45:Z9 - 1
                       FOR EM42:Z9 = 0 TO EM45:Z9
                         Z3 = EM1.L:Z7
-                        Z3 = Z3 * 52 + 2008 + Z9
+                        Z3 = Z3 * 52 + 2012 + Z9
                         Z3 = EM42:Z9 + Z3 + 4
                         EM44:Z9 = EM0:Z3
                         Z3 = EM1.L:Z2
-                        Z3 = Z3 * 52 + 2008 + Z9
+                        Z3 = Z3 * 52 + 2012 + Z9
                         Z3 = EM42:Z9 + Z3 + 4
                         IF EM44:Z9 <> EM0:Z3 THEN
                           EM43:Z9 = 0
@@ -789,7 +826,7 @@ IF EM54:Z9 <= 39 THEN
         END IF
       ELSE IF EM0:Z1 = 7 THEN
         Z4 = EM1.L:Z1
-        Z4 = Z4 * 52 + 2008 + Z9
+        Z4 = Z4 * 52 + 2012 + Z9
         EM16.L:Z9 = EM1.L:Z2
         IF EM16.L:Z9 < 0 THEN
           ' 負の添字は後ろから数える。文字数が要るので一度なめる
@@ -927,85 +964,85 @@ IF EM54:Z9 <= 39 THEN
             IF EM39:Z9 >= 32 THEN
               ' 順に渡すぶんは尽きた。前の走査が残した空き表から配る
               ' 空き表から配る。32 なら尽きた印
-              EM3673:Z9 = 32
+              EM3677:Z9 = 32
               ' アドレスを載せる Z を 1 本借りる
-              EM3677:Z9 = Z6
+              EM3681:Z9 = Z6
               ' しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする
-              IF EM3683:Z9 < 32 THEN
-                FOR EM3672:Z9 = EM3683:Z9 TO 31
+              IF EM3687:Z9 < 32 THEN
+                FOR EM3676:Z9 = EM3687:Z9 TO 31
                   ' 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す
-                  Z6 = EM3672:Z9 * 52 + 2008 + Z9
+                  Z6 = EM3676:Z9 * 52 + 2012 + Z9
                   ' **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に
-                  IF (EM3673:Z9 >= 32) AND (EM1:Z6 = 0) THEN
-                    EM3673:Z9 = EM3672:Z9
+                  IF (EM3677:Z9 >= 32) AND (EM1:Z6 = 0) THEN
+                    EM3677:Z9 = EM3676:Z9
                   END IF
                 NEXT
               END IF
               ' しおりを次へ。見つからなければ上限の先 = 空き表は空
-              EM3683:Z9 = EM3673:Z9 + 1
+              EM3687:Z9 = EM3677:Z9 + 1
               ' 借りた Z を返す
-              Z6 = EM3677:Z9
-              IF EM3673:Z9 >= 32 THEN
+              Z6 = EM3681:Z9
+              IF EM3677:Z9 >= 32 THEN
                 ' 空き表も尽きた。**ここで初めて走査する**
                 ' --- 回収 (使い切ったときだけ走る) ---
                 ' アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う
-                EM3677:Z9 = Z6
-                EM3678:Z9 = Z7
+                EM3681:Z9 = Z6
+                EM3682:Z9 = Z7
                 ' 印と走査済みを消す
-                FOR EM3672:Z9 = 0 TO 31
-                  Z6 = EM3672:Z9 * 52 + 2008 + Z9
+                FOR EM3676:Z9 = 0 TO 31
+                  Z6 = EM3676:Z9 * 52 + 2012 + Z9
                   EM1:Z6 = 0
                   EM2:Z6 = 0
                 NEXT
                 ' ルート。レジスタ全 80 個と汎用グローバル 300 個
                 ' **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている
-                FOR EM3672:Z9 = 0 TO 379
-                  IF EM3672:Z9 < 80 THEN
-                    Z7 = EM3672:Z9 * 4 + 72 + Z9
+                FOR EM3676:Z9 = 0 TO 379
+                  IF EM3676:Z9 < 80 THEN
+                    Z7 = EM3676:Z9 * 4 + 76 + Z9
                   ELSE
-                    Z7 = (EM3672:Z9 - 80) * 4 + 808 + Z9
+                    Z7 = (EM3676:Z9 - 80) * 4 + 812 + Z9
                   END IF
-                  EM3674:Z9 = EM0:Z7
-                  IF (EM3674:Z9 >= 7) AND (EM3674:Z9 <= 10) THEN
-                    IF EM3674:Z9 = 9 THEN
+                  EM3678:Z9 = EM0:Z7
+                  IF (EM3678:Z9 >= 7) AND (EM3678:Z9 <= 10) THEN
+                    IF EM3678:Z9 = 9 THEN
                       ' 鍵と値で 2 本。**どちらも配列として印を付ける。**
                       ' 中身が値スロットの並びで、読み方はふつうの配列と同じ
-                      Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                      Z6 = (EM1:Z7) * 52 + 2012 + Z9
                       IF EM1:Z6 = 0 THEN
                         EM1:Z6 = 8
-                        EM3676:Z9 = 1
+                        EM3680:Z9 = 1
                       END IF
-                      Z6 = (EM2:Z7) * 52 + 2008 + Z9
+                      Z6 = (EM2:Z7) * 52 + 2012 + Z9
                       IF EM1:Z6 = 0 THEN
                         EM1:Z6 = 8
-                        EM3676:Z9 = 1
+                        EM3680:Z9 = 1
                       END IF
-                    ELSE IF EM3674:Z9 = 10 THEN
+                    ELSE IF EM3678:Z9 = 10 THEN
                       ' **値は スロット + 1。** 0 は main でスロットを持たない
                       IF EM1:Z7 > 0 THEN
-                        Z6 = (EM1:Z7 - 1) * 52 + 2008 + Z9
+                        Z6 = (EM1:Z7 - 1) * 52 + 2012 + Z9
                         IF EM1:Z6 = 0 THEN
                           EM1:Z6 = 10
-                          EM3676:Z9 = 1
+                          EM3680:Z9 = 1
                         END IF
                       END IF
                     ELSE
                       ' 文字列と配列。値がそのままスロット番号
-                      Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                      Z6 = (EM1:Z7) * 52 + 2012 + Z9
                       IF EM1:Z6 = 0 THEN
-                        EM1:Z6 = EM3674:Z9
-                        EM3676:Z9 = 1
+                        EM1:Z6 = EM3678:Z9
+                        EM3680:Z9 = 1
                       END IF
                     END IF
                   END IF
                 NEXT
                 ' 確保してレジスタへ書くまでのスロット。**まだどこからも届かない**
                 ' 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し
-                IF EM3675:Z9 > 0 THEN
-                  Z6 = (EM3675:Z9 - 1) * 52 + 2008 + Z9
+                IF EM3679:Z9 > 0 THEN
+                  Z6 = (EM3679:Z9 - 1) * 52 + 2012 + Z9
                   IF EM1:Z6 = 0 THEN
                     EM1:Z6 = 8
-                    EM3676:Z9 = 1
+                    EM3680:Z9 = 1
                   END IF
                 END IF
                 ' 到達性を伝播する。印の付いたスロットの中身も辿る
@@ -1013,66 +1050,66 @@ IF EM54:Z9 <= 39 THEN
                 ' **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を
                 ' 抜けるだけですが、エラーの BREAK と見分けが付かなくなります
                 ' ルート走査で印が付いているので 1 周は回す
-                EM3676:Z9 = 1
-                FOR EM3679:Z9 = 0 TO 31
-                  IF EM3676:Z9 <> 0 THEN
-                    EM3676:Z9 = 0
-                    FOR EM3672:Z9 = 0 TO 31
-                      Z6 = EM3672:Z9 * 52 + 2008 + Z9
+                EM3680:Z9 = 1
+                FOR EM3683:Z9 = 0 TO 31
+                  IF EM3680:Z9 <> 0 THEN
+                    EM3680:Z9 = 0
+                    FOR EM3676:Z9 = 0 TO 31
+                      Z6 = EM3676:Z9 * 52 + 2012 + Z9
                       ' 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる
-                      EM3680:Z9 = Z6
-                      EM3674:Z9 = EM1:Z6
-                      IF EM3674:Z9 <> 0 THEN
+                      EM3684:Z9 = Z6
+                      EM3678:Z9 = EM1:Z6
+                      IF EM3678:Z9 <> 0 THEN
                         IF EM2:Z6 = 0 THEN
                           EM2:Z6 = 1
                           ' 文字列の中身はバイト列。辿らない
-                          IF EM3674:Z9 <> 7 THEN
-                            IF EM3674:Z9 = 10 THEN
+                          IF EM3678:Z9 <> 7 THEN
+                            IF EM3678:Z9 = 10 THEN
                               ' インスタンス変数は容量いっぱい使う
-                              EM3682:Z9 = 12
+                              EM3686:Z9 = 12
                             ELSE
                               ' 配列は要素数まで
-                              EM3682:Z9 = EM0:Z6
+                              EM3686:Z9 = EM0:Z6
                             END IF
                             ' **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと
                             ' して読むと、前に入っていた文字列のバイト列が型タグに見え、
                             ' プールの外へ印を書きに行くことがある
                             ' 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける
-                            IF EM3682:Z9 > 0 THEN
-                              EM3682:Z9 = EM3682:Z9 - 1
+                            IF EM3686:Z9 > 0 THEN
+                              EM3686:Z9 = EM3686:Z9 - 1
                               ' 要素は値スロットの並び。ルートと同じ手で印を付ける
-                              FOR EM3681:Z9 = 0 TO EM3682:Z9
-                                Z7 = EM3680:Z9 + 4 + EM3681:Z9 * 4
-                                EM3674:Z9 = EM0:Z7
-                                IF (EM3674:Z9 >= 7) AND (EM3674:Z9 <= 10) THEN
-                                  IF EM3674:Z9 = 9 THEN
+                              FOR EM3685:Z9 = 0 TO EM3686:Z9
+                                Z7 = EM3684:Z9 + 4 + EM3685:Z9 * 4
+                                EM3678:Z9 = EM0:Z7
+                                IF (EM3678:Z9 >= 7) AND (EM3678:Z9 <= 10) THEN
+                                  IF EM3678:Z9 = 9 THEN
                                     ' 鍵と値で 2 本。**どちらも配列として印を付ける。**
                                     ' 中身が値スロットの並びで、読み方はふつうの配列と同じ
-                                    Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                                    Z6 = (EM1:Z7) * 52 + 2012 + Z9
                                     IF EM1:Z6 = 0 THEN
                                       EM1:Z6 = 8
-                                      EM3676:Z9 = 1
+                                      EM3680:Z9 = 1
                                     END IF
-                                    Z6 = (EM2:Z7) * 52 + 2008 + Z9
+                                    Z6 = (EM2:Z7) * 52 + 2012 + Z9
                                     IF EM1:Z6 = 0 THEN
                                       EM1:Z6 = 8
-                                      EM3676:Z9 = 1
+                                      EM3680:Z9 = 1
                                     END IF
-                                  ELSE IF EM3674:Z9 = 10 THEN
+                                  ELSE IF EM3678:Z9 = 10 THEN
                                     ' **値は スロット + 1。** 0 は main でスロットを持たない
                                     IF EM1:Z7 > 0 THEN
-                                      Z6 = (EM1:Z7 - 1) * 52 + 2008 + Z9
+                                      Z6 = (EM1:Z7 - 1) * 52 + 2012 + Z9
                                       IF EM1:Z6 = 0 THEN
                                         EM1:Z6 = 10
-                                        EM3676:Z9 = 1
+                                        EM3680:Z9 = 1
                                       END IF
                                     END IF
                                   ELSE
                                     ' 文字列と配列。値がそのままスロット番号
-                                    Z6 = (EM1:Z7) * 52 + 2008 + Z9
+                                    Z6 = (EM1:Z7) * 52 + 2012 + Z9
                                     IF EM1:Z6 = 0 THEN
-                                      EM1:Z6 = EM3674:Z9
-                                      EM3676:Z9 = 1
+                                      EM1:Z6 = EM3678:Z9
+                                      EM3680:Z9 = 1
                                     END IF
                                   END IF
                                 END IF
@@ -1085,30 +1122,30 @@ IF EM54:Z9 <= 39 THEN
                   END IF
                 NEXT
                 ' **印はここから空き表になる。** しおりを先頭へ戻す
-                EM3683:Z9 = 0
+                EM3687:Z9 = 0
                 ' 借りた Z を返す
-                Z6 = EM3677:Z9
-                Z7 = EM3678:Z9
+                Z6 = EM3681:Z9
+                Z7 = EM3682:Z9
                 ' 空き表から配る。32 なら尽きた印
-                EM3673:Z9 = 32
+                EM3677:Z9 = 32
                 ' アドレスを載せる Z を 1 本借りる
-                EM3677:Z9 = Z6
+                EM3681:Z9 = Z6
                 ' しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする
-                IF EM3683:Z9 < 32 THEN
-                  FOR EM3672:Z9 = EM3683:Z9 TO 31
+                IF EM3687:Z9 < 32 THEN
+                  FOR EM3676:Z9 = EM3687:Z9 TO 31
                     ' 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す
-                    Z6 = EM3672:Z9 * 52 + 2008 + Z9
+                    Z6 = EM3676:Z9 * 52 + 2012 + Z9
                     ' **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に
-                    IF (EM3673:Z9 >= 32) AND (EM1:Z6 = 0) THEN
-                      EM3673:Z9 = EM3672:Z9
+                    IF (EM3677:Z9 >= 32) AND (EM1:Z6 = 0) THEN
+                      EM3677:Z9 = EM3676:Z9
                     END IF
                   NEXT
                 END IF
                 ' しおりを次へ。見つからなければ上限の先 = 空き表は空
-                EM3683:Z9 = EM3673:Z9 + 1
+                EM3687:Z9 = EM3677:Z9 + 1
                 ' 借りた Z を返す
-                Z6 = EM3677:Z9
-                IF EM3673:Z9 >= 32 THEN
+                Z6 = EM3681:Z9
+                IF EM3677:Z9 >= 32 THEN
                   ' 全スロットが生きている。回収しても足りない
                   EM1:Z9 = 3
                   EM2:Z9 = 10
@@ -1117,10 +1154,10 @@ IF EM54:Z9 <= 39 THEN
               END IF
             ELSE
               ' まだ順に渡せる
-              EM3673:Z9 = EM39:Z9
+              EM3677:Z9 = EM39:Z9
             END IF
-            Z3 = EM3673:Z9
-            Z3 = Z3 * 52 + 2008 + Z9
+            Z3 = EM3677:Z9
+            Z3 = Z3 * 52 + 2012 + Z9
             EM16.L:Z9 = 0   ' 新しいスロットは空から始める
             EM18.L:Z9 = EM51:Z9 - EM50:Z9   ' その文字のバイト数
             IF EM18.L:Z9 > 0 THEN
@@ -1162,10 +1199,10 @@ IF EM54:Z9 <= 39 THEN
             ' 長さを更新する
             EM16.L:Z9 = EM16.L:Z9 + EM18.L:Z9
             EM0:Z3 = EM16.L:Z9
-            EM1.L:Z1 = EM3673:Z9   ' スロット番号
+            EM1.L:Z1 = EM3677:Z9   ' スロット番号
             EM0:Z1 = 7
             ' 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない
-            IF EM3673:Z9 = EM39:Z9 THEN
+            IF EM3677:Z9 = EM39:Z9 THEN
               EM39:Z9 = EM39:Z9 + 1
             END IF
           END IF
@@ -1215,6 +1252,7 @@ IF EM54:Z9 <= 39 THEN
       Z1 = EM0:Z9 + EM33:Z9
       EM7:Z9 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
+      EM72:Z9 = 0
       Z1 = EM7:Z9 * 4 + EM32:Z9 + Z9
       Z2 = (EM7:Z9 + 1) * 4 + EM32:Z9 + Z9
       Z3 = (EM7:Z9 + 2) * 4 + EM32:Z9 + Z9
@@ -1245,7 +1283,7 @@ IF EM54:Z9 <= 39 THEN
           Z7 = Z8 / 16
           ' 文字列スロットの見出し
           Z4 = EM1.L:Z3
-          Z4 = Z4 * 52 + 2008 + Z9
+          Z4 = Z4 * 52 + 2012 + Z9
           EM18.L:Z9 = EM0:Z4   ' バイト数
           ' 書く長さと埋めるバイトを決める
           IF Z7 = 0 THEN
@@ -1362,7 +1400,7 @@ IF EM54:Z9 <= 39 THEN
           END IF
           ' スロットの見出しと書き先の先頭。どちらもループの中で動かさない
           Z4 = EM1.L:Z3
-          Z4 = Z4 * 52 + 2008 + Z9
+          Z4 = Z4 * 52 + 2012 + Z9
           EM44:Z9 = Z6   ' 書き先の先頭
           EM18.L:Z9 = EM0:Z4   ' 要素数
           ' 数値でない要素があった印。FOR を出てから判定する
@@ -1756,7 +1794,7 @@ IF EM54:Z9 <= 39 THEN
       ELSE IF EM0:Z1 = 8 THEN
         ' スロットの見出し。R[a] を書き換える前に読む
         Z4 = EM1.L:Z1
-        Z4 = Z4 * 52 + 2008 + Z9
+        Z4 = Z4 * 52 + 2012 + Z9
         EM18.L:Z9 = EM0:Z4   ' 要素数
         ' 負の添字は後ろから数える (Ruby の a[-1] は最後の要素)
         EM16.L:Z9 = EM1.L:Z2
@@ -1797,10 +1835,10 @@ IF EM54:Z9 <= 39 THEN
       ELSE IF EM0:Z1 = 9 THEN
         ' 鍵の配列の見出し。R[a] を書き換える前に読む
         Z4 = EM1:Z1
-        Z4 = Z4 * 52 + 2008 + Z9
+        Z4 = Z4 * 52 + 2012 + Z9
         EM18.L:Z9 = EM0:Z4   ' 組の数
         Z5 = EM2:Z1   ' 値の配列
-        Z5 = Z5 * 52 + 2008 + Z9
+        Z5 = Z5 * 52 + 2012 + Z9
         ' 鍵を先頭から探す。一致は型と値の両方 (Ruby の eql? と同じ)
         EM16.L:Z9 = -1
         IF EM18.L:Z9 > 0 THEN
@@ -1818,10 +1856,10 @@ IF EM54:Z9 <= 39 THEN
                   EM46:Z9 = Z3
                   EM43:Z9 = 0
                   Z3 = EM1.L:Z7
-                  Z3 = Z3 * 52 + 2008 + Z9
+                  Z3 = Z3 * 52 + 2012 + Z9
                   EM44:Z9 = EM0:Z3   ' バイト数
                   Z3 = EM1.L:Z2
-                  Z3 = Z3 * 52 + 2008 + Z9
+                  Z3 = Z3 * 52 + 2012 + Z9
                   IF EM44:Z9 = EM0:Z3 THEN
                     ' バイト数が同じ。ここから中身を見る
                     EM43:Z9 = 1
@@ -1831,11 +1869,11 @@ IF EM54:Z9 <= 39 THEN
                       EM45:Z9 = EM45:Z9 - 1
                       FOR EM42:Z9 = 0 TO EM45:Z9
                         Z3 = EM1.L:Z7
-                        Z3 = Z3 * 52 + 2008 + Z9
+                        Z3 = Z3 * 52 + 2012 + Z9
                         Z3 = EM42:Z9 + Z3 + 4
                         EM44:Z9 = EM0:Z3
                         Z3 = EM1.L:Z2
-                        Z3 = Z3 * 52 + 2008 + Z9
+                        Z3 = Z3 * 52 + 2012 + Z9
                         Z3 = EM42:Z9 + Z3 + 4
                         IF EM44:Z9 <> EM0:Z3 THEN
                           EM43:Z9 = 0
@@ -1902,6 +1940,7 @@ IF EM54:Z9 <= 39 THEN
       Z4 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
       EM7:Z9 = Z3 * 256 + Z4
+      EM72:Z9 = 0
       IF EM7:Z9 >= 32768 THEN
         EM7:Z9 = EM7:Z9 - 65536
       END IF
@@ -1920,6 +1959,7 @@ IF EM54:Z9 <= 39 THEN
       Z4 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
       EM8:Z9 = Z3 * 256 + Z4
+      EM72:Z9 = 0
       IF EM8:Z9 >= 32768 THEN
         EM8:Z9 = EM8:Z9 - 65536
       END IF
@@ -1941,6 +1981,7 @@ IF EM54:Z9 <= 39 THEN
       Z4 = ZF98304:Z1
       EM0:Z9 = EM0:Z9 + 1
       EM8:Z9 = Z3 * 256 + Z4
+      EM72:Z9 = 0
       IF EM8:Z9 >= 32768 THEN
         EM8:Z9 = EM8:Z9 - 65536
       END IF

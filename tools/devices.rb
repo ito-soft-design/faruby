@@ -670,8 +670,28 @@ module FaRuby
         raise ArgumentError, "この機種は 1 インスタンスだけです (instances: #{layout.instances})"
       end
 
+      check_signed_word!
       yield
     end
+
+    # 固定領域が符号付き INT に収まるか
+    #
+    # **三菱のワードは符号付きです** (-32768〜32767)。固定領域のアドレスは
+    # ラベル配列の添字とインデックスレジスタ Z に載るので、32767 を超えると
+    # 負に回り込みます。**1 バンク (32768 ワード) ちょうどまでなら、最後の
+    # アドレスが 32767 なので収まります** (doc/melsec.md)。
+    def check_signed_word!
+      return if layout.fixed_last_addr <= WORD_MAX
+
+      raise ArgumentError,
+            "固定領域が符号付き INT を超えます " \
+            "(先頭から #{layout.fixed_last_addr} ワード目 > #{WORD_MAX})。" \
+            "**三菱のワードは符号付きです** — 1 インスタンスを #{WORD_MAX + 1} " \
+            "ワード以内にしてください"
+    end
+
+    # 符号付き 16 ビットの上限
+    WORD_MAX = 32_767
 
     # レジスタファイルを 0 で埋める
     #

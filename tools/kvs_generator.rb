@@ -3069,14 +3069,40 @@ module FaRuby
 
     # --- オペランドフェッチ (命令形式から生成) ---
 
+    # 命令形式に従ってオペランドを読む
+    #
+    # **b だけは `OP_EXT2` の旗を見ます。** 旗が立っていたら 2 バイト目も
+    # 読んで合成します (mruby は b が 255 を超えるとそう出します)。
+    #
+    # **読み終わったら旗を落とします。** `OP_EXT2` の枝は自分の取り込みの
+    # 後で旗を立てるので、ここで落としても消えません
     def fetch_operands(sizes)
       sizes.each_with_index do |bytes, i|
         target = operand(OPERAND_NAMES[i])
         case bytes
-        when 1 then fetch_byte(target)
+        when 1 then i == 1 ? fetch_byte_or_u16(target) : fetch_byte(target)
         when 2 then fetch_u16(target)
         else        fetch_u24(target)
         end
+      end
+      line "#{ext2} = 0"
+    end
+
+    def ext2 = state(layout.ext2_addr)
+
+    def set_ext2
+      note "次の命令の b は 2 バイト (mruby の OP_EXT2)"
+      line "#{ext2} = 1"
+    end
+
+    # 1 バイト読み、OP_EXT2 の旗が立っていたら 2 バイト目も読む
+    def fetch_byte_or_u16(target)
+      fetch_byte(target)
+      if_("#{ext2} <> 0") do
+        note "OP_EXT2: b は 2 バイト (上位が先)"
+        line "Z3 = #{target}"
+        read_bytecode_into("Z4")
+        line "#{target} = Z3 * 256 + Z4"
       end
     end
 

@@ -36,8 +36,8 @@ IF VMFIRSTSCAN THEN
     (* 実行中の irep をトップレベル (0番) に戻す *)
     VMFRAMESP := 0;   (* 呼び出しの深さ *)
     VMARRAYSP := 0;   (* 配列プールの空き先頭 *)
-    VMW3683 := 32;   (* 空き表は空 (走査してから配る) *)
-    VMREGBASE := 72;   (* レジスタ窓の先頭 *)
+    VMW3687 := 32;   (* 空き表は空 (走査してから配る) *)
+    VMREGBASE := 76;   (* レジスタ窓の先頭 *)
     VMCURIREP := 0;
     (* IREP テーブルから実行中の irep の情報を写す *)
     Z1 := VMIREPTABLE;
@@ -48,7 +48,7 @@ IF VMFIRSTSCAN THEN
     VMNREGS := ZR4Z1;
 
     (* レジスタファイルクリア (型タグを TT_EMPTY に) *)
-    FOR VMLOOPCOUNTER := 18 TO 97 DO
+    FOR VMLOOPCOUNTER := 19 TO 98 DO
       VMSLOT[VMLOOPCOUNTER].SLTAG := 0;
     END_FOR;
 
@@ -58,7 +58,7 @@ IF VMFIRSTSCAN THEN
     VMSLOT[(Z1 - 4000) / 4].SLTAG := 10;
 
     (* 汎用グローバル変数クリア (型タグを TT_EMPTY に) *)
-    FOR VMLOOPCOUNTER := 202 TO 501 DO
+    FOR VMLOOPCOUNTER := 203 TO 502 DO
       VMSLOT[VMLOOPCOUNTER].SLTAG := 0;
     END_FOR;
 
@@ -79,8 +79,8 @@ IF VMRESETREQ = 1 THEN
   (* 実行中の irep をトップレベル (0番) に戻す *)
   VMFRAMESP := 0;   (* 呼び出しの深さ *)
   VMARRAYSP := 0;   (* 配列プールの空き先頭 *)
-  VMW3683 := 32;   (* 空き表は空 (走査してから配る) *)
-  VMREGBASE := 72;   (* レジスタ窓の先頭 *)
+  VMW3687 := 32;   (* 空き表は空 (走査してから配る) *)
+  VMREGBASE := 76;   (* レジスタ窓の先頭 *)
   VMCURIREP := 0;
   (* IREP テーブルから実行中の irep の情報を写す *)
   Z1 := VMIREPTABLE;
@@ -91,7 +91,7 @@ IF VMRESETREQ = 1 THEN
   VMNREGS := ZR4Z1;
 
   (* レジスタファイルクリア (型タグを TT_EMPTY に) *)
-  FOR VMLOOPCOUNTER := 18 TO 97 DO
+  FOR VMLOOPCOUNTER := 19 TO 98 DO
     VMSLOT[VMLOOPCOUNTER].SLTAG := 0;
   END_FOR;
 
@@ -101,7 +101,7 @@ IF VMRESETREQ = 1 THEN
   VMSLOT[(Z1 - 4000) / 4].SLTAG := 10;
 
   (* 汎用グローバル変数クリア (型タグを TT_EMPTY に) *)
-  FOR VMLOOPCOUNTER := 202 TO 501 DO
+  FOR VMLOOPCOUNTER := 203 TO 502 DO
     VMSLOT[VMLOOPCOUNTER].SLTAG := 0;
   END_FOR;
 

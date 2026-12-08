@@ -71,8 +71,9 @@ module FaRuby
       check_limit("レジスタ数", list.map(&:nregs).max, layout.max_regs)
       check_limit("バイトコード長", list.sum(&:ilen), layout.max_bytecode)
       check_limit("定数プールのエントリ数", list.sum { |i| i.pool.size }, layout.max_pool)
+      # **シンボル表は全 irep ぶんをまとめた 1 本です。** 1 つの irep が
+      # 全部を使うこともできます (`OP_EXT2` を実装したので 256 の壁は無い)
       check_limit("シンボル数", list.sum { |i| i.symbols.size }, layout.max_symbols)
-      check_symbols_per_irep(list)
       check_undefined_methods(list)
       # **`::` を先に見ます。** 畳めなかった `A::B::L` は「代入が無い」の
       # 形でも引っ掛かりますが (`A::B` を読んでいることになる)、そちらの
@@ -181,29 +182,15 @@ def check_features(ireps)
         "doc/melsec.md"
 end
 
-    # 1 つの irep が持てる名前の数
+    # **1 つの irep が持てる名前に別の上限はありません。**
     #
-    # **オペランドが 1 バイトなので 256 までです。** これを超えると mruby は
-    # `OP_EXT2` を置いてオペランドを 2 バイトにします (実測: 256 個目の
-    # `$v256 = 256` から出ます)。faRuby は `OP_EXT*` を実装していないので、
-    # 通すと実行時に「未知のオペコード 103」で止まります。
+    # mruby は 256 個目の名前から前置命令 `OP_EXT2` を出してオペランドを
+    # 2 バイトにします (実測: `$v256 = 256` から)。VM が旗を見て 2 バイト目を
+    # 読むようにしたので (`tools/opcode_table.rb` の 0x67、
+    # `MemoryLayout::OFFSET_EXT2`)、**残るのはシンボル表の大きさだけ**です。
     #
-    # **数えるのは irep ごと**です。オペランドはその irep のシンボル表の
-    # 何番目かを指すので、メソッドに分ければ合計はこれを超えられます。
-    MAX_SYMBOLS_PER_IREP = 256
-
-    def check_symbols_per_irep(ireps)
-      over = ireps.each_with_index.find { |irep, _| irep.symbols.size > MAX_SYMBOLS_PER_IREP }
-      return unless over
-
-      irep, index = over
-      raise CodegenError,
-            "#{index.zero? ? 'トップレベル' : "irep #{index}"}の名前が多すぎます " \
-            "(#{irep.symbols.size} > #{MAX_SYMBOLS_PER_IREP})。" \
-            "**1 つの irep が持てる名前は 256 までです** " \
-            "(mruby がオペランドを 2 バイトにする `OP_EXT2` を出し、faRuby は" \
-            "それを実装していません)。メソッドに分けてください"
-    end
+    # **`OP_EXT1` / `OP_EXT3` は実装していません。** あちらが広げる a は
+    # レジスタ番号で、`max_regs` を超える形は faRuby では作れないためです。
 
     # メソッド呼び出しの命令。どれもオペランド b がメソッド名
     CALL_OPCODES = %i[OP_SEND OP_SSEND OP_SENDB OP_SSENDB].freeze

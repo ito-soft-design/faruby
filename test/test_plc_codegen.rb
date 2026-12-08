@@ -537,10 +537,16 @@ end
     assert_equal "100", mappings[0][:address]
   end
 
-  # デバイステーブルが汎用グローバル領域を侵さないこと
-  def test_device_table_fits_before_general_globals
-    last = layout.device_table_base + (layout.max_symbols - 1) * DEVICE_TABLE_STRIDE + DEVICE_TABLE_STRIDE - 1
-    assert_operator last, :<, layout.general_global_base
+  # シンボル表が固定ブロックの中に収まること
+  #
+  # **可変領域と比べても意味がありません。** 固定はバンクの先頭からの相対、
+  # 可変は `base` からの絶対で、別の空間です (昔は 1 つのブロックでした)。
+  def test_device_table_fits_in_the_fixed_block
+    last = layout.device_table_base + layout.max_symbols * DEVICE_TABLE_STRIDE - 1
+
+    assert_operator last, :<, layout.string_pool_base, "シンボル表の次は文字列定数"
+    assert_operator layout.string_pool_base + layout.max_string_words, :<=,
+                    layout.fixed_instance_size, "固定ブロックに収まる"
   end
 
   # === デバイスマッピング ===
@@ -698,27 +704,34 @@ end
     assert_includes error.message, "変数の数"
   end
 
-  # === 1 つの irep が持てる名前の数 ===
+  # === 名前の数 ===
 
-  # **256 を超えたらコンパイル時に止める。**
+  # **1 つの irep が 256 を超えても通る。** `OP_EXT2` を実装したので
   #
-  # オペランドが 1 バイトなので、超えると mruby は `OP_EXT2` を置いて
-  # 2 バイトにします。faRuby は実装していないため、通すと実行時に
-  # 「未知のオペコード 103」で止まります (実測)。
-  def test_too_many_names_in_one_irep_stops
-    limit = FaRuby::PlcCodegen::MAX_SYMBOLS_PER_IREP
-    roomy = FaRuby::MemoryLayout.from_config("max_symbols" => limit * 2,
-                                             "max_globals" => limit * 2,
+  # mruby は 256 個目の名前から `OP_EXT2` を置いてオペランドを 2 バイトに
+  # します。VM が旗を見て読むようにしたため、**残る上限はシンボル表の
+  # 大きさだけ**です。
+  def test_one_irep_may_hold_more_than_256_names
+    roomy = FaRuby::MemoryLayout.from_config("max_symbols" => 1000,
+                                             "max_globals" => 1000,
                                              "max_bytecode" => 20_000)
-    names = (1..limit).map { |i| "$v#{i}" }
+    names = (1..300).map { |i| "$v#{i}" }
+
     FaRuby::PlcCodegen.new(build_irep(symbols: names), layout: roomy).validate!
+  end
+
+  # 表に入らなければ止める
+  def test_more_names_than_the_table_stops
+    roomy = FaRuby::MemoryLayout.from_config("max_symbols" => 300,
+                                             "max_globals" => 1000,
+                                             "max_bytecode" => 20_000)
+    names = (1..301).map { |i| "$v#{i}" }
 
     error = assert_raises(FaRuby::CodegenError) do
-      FaRuby::PlcCodegen.new(build_irep(symbols: names + ["$over"]), layout: roomy).validate!
+      FaRuby::PlcCodegen.new(build_irep(symbols: names), layout: roomy).validate!
     end
 
-    assert_includes error.message, "OP_EXT2"
-    assert_includes error.message, "トップレベル"
+    assert_includes error.message, "シンボル数"
   end
 
   # === 定義されていないメソッド ===
@@ -843,16 +856,19 @@ end
     FaRuby::PlcCodegen.new(irep).validate!
   end
 
-  # **メソッドに分ければ合計は超えられる。** 番号は irep ごとだから
-  def test_the_limit_is_per_irep_not_total
-    limit = FaRuby::PlcCodegen::MAX_SYMBOLS_PER_IREP
-    roomy = FaRuby::MemoryLayout.from_config("max_symbols" => limit * 2,
-                                             "max_globals" => limit * 2,
+  # **シンボル表は全 irep が分け合う 1 本です。** メソッドに分けても増えません
+  def test_the_symbol_table_is_shared_by_every_irep
+    roomy = FaRuby::MemoryLayout.from_config("max_symbols" => 300,
+                                             "max_globals" => 1000,
                                              "max_bytecode" => 20_000)
-    irep = build_irep(symbols: (1..limit).map { |i| "$a#{i}" })
-    irep.add_child(build_irep(symbols: (1..limit).map { |i| "$b#{i}" }))
+    irep = build_irep(symbols: (1..200).map { |i| "$a#{i}" })
+    irep.add_child(build_irep(symbols: (1..200).map { |i| "$b#{i}" }))
 
-    FaRuby::PlcCodegen.new(irep, layout: roomy).validate!
+    error = assert_raises(FaRuby::CodegenError) do
+      FaRuby::PlcCodegen.new(irep, layout: roomy).validate!
+    end
+
+    assert_includes error.message, "シンボル数", "合計 400 は 300 に入らない"
   end
 
   # 同じ名前は irep をまたいでも 1 枠。アドレスで数える

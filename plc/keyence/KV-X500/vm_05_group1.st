@@ -23,6 +23,7 @@ IF EM54:Z9 <= 8 THEN
 
     IF EM6:Z9 = 0 THEN
       // OP_NOP (Z): 何もしない
+      EM72:Z9 := 0;
 
     ELSIF EM6:Z9 = 1 THEN
       // OP_MOVE (BB): R[a] = R[b]
@@ -32,6 +33,15 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM8:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      IF EM72:Z9 <> 0 THEN
+        // OP_EXT2: b は 2 バイト (上位が先)
+        Z3 := EM8:Z9;
+        Z1 := EM0:Z9 + EM33:Z9;
+        Z4 := ZF98304:Z1;
+        EM0:Z9 := EM0:Z9 + 1;
+        EM8:Z9 := Z3 * 256 + Z4;
+      END_IF;
+      EM72:Z9 := 0;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
       Z2 := EM8:Z9 * 4 + EM32:Z9 + Z9;
       EM1.L:Z1 := EM1.L:Z2;
@@ -45,6 +55,15 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM8:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      IF EM72:Z9 <> 0 THEN
+        // OP_EXT2: b は 2 バイト (上位が先)
+        Z3 := EM8:Z9;
+        Z1 := EM0:Z9 + EM33:Z9;
+        Z4 := ZF98304:Z1;
+        EM0:Z9 := EM0:Z9 + 1;
+        EM8:Z9 := Z3 * 256 + Z4;
+      END_IF;
+      EM72:Z9 := 0;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
       Z2 := EM8:Z9 * 4 + EM34:Z9;
       EM1.L:Z1 := ZF98305.L:Z2;
@@ -58,6 +77,15 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM8:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      IF EM72:Z9 <> 0 THEN
+        // OP_EXT2: b は 2 バイト (上位が先)
+        Z3 := EM8:Z9;
+        Z1 := EM0:Z9 + EM33:Z9;
+        Z4 := ZF98304:Z1;
+        EM0:Z9 := EM0:Z9 + 1;
+        EM8:Z9 := Z3 * 256 + Z4;
+      END_IF;
+      EM72:Z9 := 0;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
       EM1.L:Z1 := EM8:Z9;
       EM0:Z1 := 4;
@@ -70,6 +98,15 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM8:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      IF EM72:Z9 <> 0 THEN
+        // OP_EXT2: b は 2 バイト (上位が先)
+        Z3 := EM8:Z9;
+        Z1 := EM0:Z9 + EM33:Z9;
+        Z4 := ZF98304:Z1;
+        EM0:Z9 := EM0:Z9 + 1;
+        EM8:Z9 := Z3 * 256 + Z4;
+      END_IF;
+      EM72:Z9 := 0;
       // 2の補数を32ビットで組み立てる
       EM16:Z9 := 0 - EM8:Z9;
       EM17:Z9 := 0;
@@ -85,6 +122,7 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM7:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      EM72:Z9 := 0;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
       EM1.L:Z1 := -1;
       EM0:Z1 := 4;
@@ -94,6 +132,7 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM7:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      EM72:Z9 := 0;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
       EM1.L:Z1 := 0;
       EM0:Z1 := 4;
@@ -103,6 +142,7 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM7:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      EM72:Z9 := 0;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
       EM1.L:Z1 := 1;
       EM0:Z1 := 4;
@@ -112,6 +152,7 @@ IF EM54:Z9 <= 8 THEN
       Z1 := EM0:Z9 + EM33:Z9;
       EM7:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
+      EM72:Z9 := 0;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
       EM1.L:Z1 := 2;
       EM0:Z1 := 4;

@@ -708,13 +708,24 @@ class TestKvsGenerator < Minitest::Test
   # === オペランドフェッチが命令形式から生成されている ===
 
   # OP_MOVE (BB) は 1 バイトオペランドを 2 つ読む
+  #
+  # **b だけ 3 回目の読みを条件付きで持ちます。** mruby は b が 255 を超えると
+  # `OP_EXT2` を前に置くので、旗が立っていたら 2 バイト目も読んで合成します
+  # (立っていなければ 2 回で終わります)。
   def test_bb_format_fetches_two_bytes
     body = opcode_body(0x01)
-    assert_equal 2, count_pc_increments(body)
+    assert_equal 3, count_pc_increments(body)
     # バイトコードは固定領域 (FM) から読む
     fixed = emitter.fixed_indexed_base
     assert_includes body, "#{operand(:a)} = #{fixed}:Z1"
     assert_includes body, "#{operand(:b)} = #{fixed}:Z1"
+    assert_includes body, "#{emitter.ext2} <> 0", "OP_EXT2 の旗を見る"
+    assert_includes body, "#{operand(:b)} = Z3 * 256 + Z4", "2 バイト目と合成する"
+  end
+
+  # **旗は読み終わったら落とす。** 次の命令へ持ち越さない
+  def test_the_ext2_flag_is_cleared_after_the_fetch
+    assert_includes opcode_body(0x01), "#{emitter.ext2} = 0"
   end
 
   # OP_LOADI32 (BSS) は 1 バイト + 16ビット × 2 を読む
