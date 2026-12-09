@@ -34,6 +34,7 @@ IF VMFIRSTSCAN THEN
     VMSTEPCOUNTL := 0;   (* STEP_COUNT = 0 *)
 
     (* 実行中の irep をトップレベル (0番) に戻す *)
+    VMEXT2 := 0;   (* OP_EXT2 の旗 *)
     VMFRAMESP := 0;   (* 呼び出しの深さ *)
     VMARRAYSP := 0;   (* 配列プールの空き先頭 *)
     VMW3687 := 32;   (* 空き表は空 (走査してから配る) *)
@@ -77,6 +78,7 @@ IF VMRESETREQ = 1 THEN
   VMSTEPCOUNTL := 0;   (* STEP_COUNT = 0 *)
 
   (* 実行中の irep をトップレベル (0番) に戻す *)
+  VMEXT2 := 0;   (* OP_EXT2 の旗 *)
   VMFRAMESP := 0;   (* 呼び出しの深さ *)
   VMARRAYSP := 0;   (* 配列プールの空き先頭 *)
   VMW3687 := 32;   (* 空き表は空 (走査してから配る) *)

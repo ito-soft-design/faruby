@@ -516,6 +516,9 @@ OP_RETURN_CODE =
       image[layout.frame_sp_addr] = 0
       image[layout.array_sp_addr] = 0
       image[layout.call_argc_addr] = 0
+      # **転送のときにも落とします。** 立ったままだと最初の命令で b を
+      # 2 バイト読み、以降の命令の切れ目が全部ずれます (実機で確認)
+      image[layout.ext2_addr] = 0
       # バイト列は変換しない。文字の切れ目を数えるためだけに種別を渡す
       image[layout.str_encoding_addr] = @encoding
       # FARUBY_STR_FILL を書かないプログラムのための既定値
