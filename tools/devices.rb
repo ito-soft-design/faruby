@@ -671,6 +671,7 @@ module FaRuby
       end
 
       check_signed_word!
+      check_spare_word!
       yield
     end
 
@@ -692,6 +693,22 @@ module FaRuby
 
     # 符号付き 16 ビットの上限
     WORD_MAX = 32_767
+
+    # 配列の後ろに 1 語空いているか
+    #
+    # **GX Works2 は添字付きのアクセスを「先頭 + 要素数」を基準に組み立てます。**
+    # 配列がデバイスの端で終わると、その基準が実在しないデバイスを指して
+    # OPERATION ERROR になります (実機で確認)。中身の分だけ宣言しているので、
+    # 切り上げの余りがそのまま逃げ場になります。
+    def check_spare_word!
+      return if layout.fixed_origin + layout.fixed_content_size <= WORD_MAX
+
+      raise ArgumentError,
+            "固定領域の後ろに 1 語も残りません " \
+            "(配列の次が #{layout.fixed_origin + layout.fixed_content_size} > #{WORD_MAX})。" \
+            "**GX Works2 は配列の「先頭 + 要素数」を基準に添字を組み立てます** — " \
+            "中身を #{WORD_MAX} ワード以内にしてください"
+    end
 
     # レジスタファイルを 0 で埋める
     #
@@ -1176,7 +1193,14 @@ module FaRuby
     # (タグ 1 + 値 2 + 予備 1) で、MELSEC の構造体は詰め物が入りません。
     def register_arrays
       slots = layout.instance_size / VmConstants::SLOT_WORDS
-      fixed_slots = layout.fixed_instance_size / VmConstants::SLOT_WORDS
+      # **固定領域の配列は中身の分だけ宣言します。** パディングまで入れて
+      # ZR の端ぴったり (ZR0-ZR32767) にすると、GX Works2 が添字付きの
+      # アクセスを「先頭 + 要素数」を基準にした形に組み立てるため、実在
+      # しない ZR32768 を指して OPERATION ERROR になります。8K の配置では
+      # 配列 8,000 語に対しファイルレジスタが 8,192 点あり、基準の ZR8000
+      # が実在していたので表に出ませんでした (実機で確認)
+      fixed_words = layout.fixed_content_size
+      fixed_slots = fixed_words / VmConstants::SLOT_WORDS
       variable = "#{layout.device_name}#{layout.origin}"
       fixed = "#{fixed_device}#{layout.fixed_origin}"
 
@@ -1187,7 +1211,7 @@ module FaRuby
       remember(FIXED_SLOTF, array_of(SLOT_FLOAT_TYPE, fixed_slots), fixed, "同じ場所を実数で")
       remember(FIXED_SLOTW, array_of(SLOT_WORD_TYPE, fixed_slots), fixed,
                "同じ場所を 16 ビット 2 つで")
-      remember(FIXED_WORD, array_of("INT", layout.fixed_instance_size), fixed, "バイトコードと表")
+      remember(FIXED_WORD, array_of("INT", fixed_words), fixed, "バイトコードと表")
       remember(Z_SAVE, array_of("INT", 9),
                "#{layout.device_name}#{layout.z_save_addr(1)}", "Z の退避先")
       noop_statement

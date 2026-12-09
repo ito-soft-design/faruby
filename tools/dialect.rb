@@ -462,6 +462,11 @@ module FaRuby
     def opens_block?(code) = code.end_with?("THEN") || code.end_with?("DO") || code == "ELSE"
     def closes_block?(code) = code.start_with?("ELSIF", "END_") || code == "ELSE"
 
+    # ラベルの手順に出す固定領域の配列の型 (配置を変えても古くならないように)
+    def fixed_word_type(devices)
+      "ARRAY [0..#{devices.layout.fixed_instance_size - 1}] OF INT"
+    end
+
     def label_document(devices)
       structures = devices.structure_definitions.map { |name, members|
         rows = members.map { |member, type| "| #{member} | #{devices.japanese_type(type)} |" }
@@ -483,6 +488,12 @@ module FaRuby
         **3 は取り込むたびに毎回です。** 取り込みで先頭デバイスが消えます
         (実機で確認済み)。ラベルを 1 つ足しただけでも、6 つを設定し直す
         ことになります。
+
+        **配列は中身の分だけ宣言してあります。** `#{devices.class::FIXED_WORD}` は
+        `#{fixed_word_type(devices)}` で、ファイルレジスタより小さいのは意図した
+        とおりです。GX Works2 は添字付きのアクセスを**「先頭 + 要素数」を基準に**
+        組み立てるので、端まで宣言すると基準が実在せず OPERATION ERROR になります
+        (実機で確認)。CSV のまま取り込んでください。
 
         ## 構造体の配列に先頭デバイスを設定する
 
