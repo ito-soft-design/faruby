@@ -4,11 +4,10 @@
 # コンベア 1 で流れてきたワークを検知して止め、押出しシリンダで
 # コンベア 2 に移します。移載数は D0 に記録されます。
 #
-# 対象機種は Q / iQ-R。KV には Y0 が無いので、動かすには表を
-# 書き換えます。
+# 対象機種は Q / iQ-R
 #
-# **simulation は設備が無いときだけです。** 実機では loop から
-# 外してください。
+# **simulation は入力を模擬的に変化させます。
+# ** 実機では loop から外してください。
 
 @timer1 = nil
 @timer_y0 = nil
@@ -18,22 +17,20 @@
 @cycle_pre_end = false
 @cycle_end = false
 
-@runnig_up = false
-@ex_runnig = false
+@running_up = false
+@ex_running = false
 
 class Cylinder
-  # **デバイスのハンドルを受け取ります。** 表の `ref` は中身ではなく
-  # デバイスそのものなので、1 台ごとに違うデバイスを渡せます。
-  # 2 台目は 1 行です。
-  def initialize(mov_out, ret_out, mov_sen, ret_sen)
-    @mov_out = mov_out
-    @ret_out = ret_out
-    @mov_sen = mov_sen
-    @ret_sen = ret_sen
+  # **デバイスのハンドルを受け取ります。** 表の `ref` はデバイスの参照になります。
+  def initialize(mov_out_ref, ret_out_ref, mov_sen_ref, ret_sen_ref)
+    @mov_out_ref = mov_out_ref
+    @ret_out_ref = ret_out_ref
+    @mov_sen_ref = mov_sen_ref
+    @ret_sen_ref = ret_sen_ref
 
-    # **着いたと見なすまで** (センサのばたつきを吸う)
+    # **確定するまでの時間** (センサのチャタリング防止)
     @settle_ms = 300
-    # **指令してから着かなければ異常**
+    # **指令してからこの時間で到達しなければ異常**
     @timeout_ms = 3000
 
     @mov_dly = nil
@@ -43,14 +40,14 @@ class Cylinder
   end
 
 
-  # 前進指令。**後退を落としてから出します** (SOL の両励磁を防ぐ)
+  # 前進指令。
   def do_move
     @ret_at = nil
     if moved?
       @mov_at = nil
     else
-      @ret_out[0] = false
-      @mov_out[0] = true
+      @ret_out_ref[0] = false
+      @mov_out_ref[0] = true
       @mov_at ||= $FARUBY_TICKS
     end
   end
@@ -61,29 +58,27 @@ class Cylinder
     if returned?
       @ret_at = nil
     else
-      @mov_out[0] = false
-      @ret_out[0] = true
+      @mov_out_ref[0] = false
+      @ret_out_ref[0] = true
       @ret_at ||= $FARUBY_TICKS
     end
   end
 
-  # 両方落とす (運転していないとき)
+  # 停止指令
   def do_stop
-    @mov_out[0] = false
-    @ret_out[0] = false
+    @mov_out_ref[0] = false
+    @ret_out_ref[0] = false
     @mov_at = nil
     @ret_at = nil
   end
 
-  # **着いたら指令を落とします。** 毎周呼びます (SOL を押し続けない)
+  # **端に到達した時や異常の時に停止させます。** 毎周期呼んで確認します
   def update
-    @mov_out[0] = false if moved? || move_error?
-    @ret_out[0] = false if returned? || return_error?
+    @mov_out_ref[0] = false if moved? || move_error?
+    @ret_out_ref[0] = false if returned? || return_error?
   end
 
-  # **前進させているのに着かない。** 引っかかり・配管抜け・センサ不良
-  #
-  # 保持はしません。指令している間だけ真になります
+  # **前進させているのに前進端に着かない。** 引っかかり・配管抜け・センサ不良
   def move_error?
     if @mov_at
       ($FARUBY_TICKS - @mov_at) >= @timeout_ms
@@ -92,7 +87,7 @@ class Cylinder
     end
   end
 
-  # 後退させているのに着かない
+  # 後退させているのに後退端に着かない
   def return_error?
     if @ret_at
       ($FARUBY_TICKS - @ret_at) >= @timeout_ms
@@ -105,7 +100,7 @@ class Cylinder
 
   # 前進端に着いて整定したか (@settle_ms)
   def moved?
-    if @mov_sen[0] && !@ret_sen[0]
+    if @mov_sen_ref[0] && !@ret_sen_ref[0]
       @mov_dly ||= $FARUBY_TICKS
       ($FARUBY_TICKS - @mov_dly) >= @settle_ms
     else
@@ -114,8 +109,9 @@ class Cylinder
     end
   end
 
+  # 後退端に着いて整定したか (@settle_ms)
   def returned?
-    if @ret_sen[0] && !@mov_sen[0]
+    if @ret_sen_ref[0] && !@mov_sen_ref[0]
       @ret_dly ||= $FARUBY_TICKS
       ($FARUBY_TICKS - @ret_dly) >= @settle_ms
     else
@@ -125,29 +121,29 @@ class Cylinder
   end
 end
 
-@cyl = Cylinder.new($cyl_mov_out, $cyl_ret_out,
-                    $cyl_mov_sen, $cyl_ret_sen)
+@cyl = Cylinder.new($cyl_mov_out_ref, $cyl_ret_out_ref,
+                    $cyl_mov_sen_ref, $cyl_ret_sen_ref)
 
 def cycle
 
   # m0パルス
-  @runnig_up = @ex_runnig != @runnig
-  @ex_runnig = @runnig
+  @running_up = @ex_running != @running
+  @ex_running = @running
 
 
   # 運転中
   if @run_btn && @cyl.returned? && !@moving_to_org
-    @runnig = true
+    @running = true
   end
   if @stop_done || @emg_stop_err
-    @runnig = false
+    @running = false
   end
 
   # サイクル停止要求
   if @stop_btn
     @stop_req = true
   end
-  if !@runnig || @run_btn
+  if !@running || @run_btn
     @stop_req = false
   end
 
@@ -159,10 +155,10 @@ def cycle
   end
 
   # 運転中のシーケンス
-  if @runnig
+  if @running
 
     # S1: コンベア1運転
-    if @runnig_up || (@s4 && @cyl.returned?)
+    if @running_up || (@s4 && @cyl.returned?)
       @s1 = true
     end
     if @s2
@@ -210,7 +206,7 @@ def cycle
   end
 
   # 原点復帰
-  if @reset_btn && !@runnig
+  if @reset_btn && !@running
     @moving_to_org = true
   end
   if @cyl.returned? || @emg_stop_err
@@ -238,7 +234,7 @@ def cycle
   # コンベアモーター1
   @conv_1_out = @s1
   # コンベアモーター2
-  @conv_2_out = @runnig
+  @conv_2_out = @running
   # 押出しSOL。**指令はシリンダに頼みます** (両励磁の防止は中)
   if @s3
     @cyl.do_move
@@ -248,7 +244,7 @@ def cycle
     @cyl.do_stop
   end
   # 運転表示灯
-  @run_lamp = @runnig
+  @run_lamp = @running
   # サイクル停止表示灯
   @stop_lamp = @stop_req && $FARUBY_CLOCK_1S
   # 非常停止表示灯
@@ -267,23 +263,23 @@ def simulation
     @timer_y0 = nil
   end
 
-  if $cyl_mov_out[0]
+  if $cyl_mov_out_ref[0]
     @timer_y2 ||= $FARUBY_TICKS
     if ($FARUBY_TICKS - @timer_y2) >= 500
-      $cyl_mov_sen[0] = true
+      $cyl_mov_sen_ref[0] = true
     end
-    $cyl_ret_sen[0] = false
-    @work_sen = false if $cyl_mov_sen[0]
+    $cyl_ret_sen_ref[0] = false
+    @work_sen = false if $cyl_mov_sen_ref[0]
   else
     @timer_y2 = nil
   end
 
-  if $cyl_ret_out[0]
+  if $cyl_ret_out_ref[0]
     @timer_y3 ||= $FARUBY_TICKS
     if ($FARUBY_TICKS - @timer_y3) >= 500
-      $cyl_ret_sen[0] = true
+      $cyl_ret_sen_ref[0] = true
     end
-    $cyl_mov_sen[0] = false
+    $cyl_mov_sen_ref[0] = false
   else
     @timer_y3 = nil
   end

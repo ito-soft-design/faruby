@@ -1386,6 +1386,36 @@ h["n"] += 2
 | [doc/hash.md](doc/hash.md) | ハッシュと Symbol |
 | [doc/plc_access_issues.md](doc/plc_access_issues.md) | plc_access で見つかった問題の記録 |
 
+## トラブルシューティング
+
+### macOS から PLC に繋がらない
+
+`nc` や `ping` では届くのに、`rake console` の `load` や `connect` で
+「繋がりません」になるときは、**セキュリティソフトのネットワーク拡張**が
+Ruby の通信を止めている可能性があります。
+
+macOS のシステムネットワーク拡張はアプリケーションごとに通信を制御します。
+`/usr/bin/nc` のようなシステムバイナリは通しても、`~/.rbenv/` や
+Homebrew 配下の Ruby はブロックすることがあります。
+
+```
+faruby> load
+ERROR: 10.0.1.202:5010 に繋がりません (NoMethodError: ...)
+```
+
+**確認方法**
+
+ターミナル.app から `rake console` を試してください。ターミナルからは繋がるのに
+VSCode のターミナルからは繋がらない場合、VSCode がブロックされています。
+
+**対処方法**
+
+**システム設定 → プライバシーとセキュリティ → ローカルネットワーク**で
+VSCode のアクセスを許可してください。変更後は VSCode の再起動が必要です。
+
+macOS はアプリケーション単位でローカルネットワークへのアクセスを管理するため、
+ターミナル.app では通っても VSCode からは止められることがあります。
+
 ## ライセンス
 
 MIT License
