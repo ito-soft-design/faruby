@@ -45,6 +45,13 @@ module FaRuby
     TT_OBJECT  = 10
     TT_DEVICE  = 11    # デバイス族への参照 ($DM など)
     TT_PROC    = 12    # メソッドの本体への参照。値は irep 番号
+    TT_CLASS   = 13    # クラス参照。値は class_number
+    # 組み込みクラス (`Array` / `Hash`)。値は BUILTIN_CLASS_*
+    #
+    # **利用者のクラスとは別のタグです。** `new` の中で作るものが違い、
+    # メソッド表の行も持ちません。TT_CLASS の隣に置いてあるので、
+    # `new` の受け手の検査は 13-14 の 1 範囲で済みます。
+    TT_BUILTIN_CLASS = 14
 
     # --- デバイス参照 (TT_DEVICE) の表現 ---
     #
@@ -189,6 +196,51 @@ module FaRuby
     # デバイスと違って幅がありません。Ruby の値をそのまま置く場所なので、
     # 型タグごと写せば実数も配列もハッシュも文字列も持てます。
     SYMBOL_KIND_GLOBAL = 5
+    # クラス名 (`Counter`)。1 ワード目にホストが振ったクラス番号
+    #
+    # **クラスはコンパイル時に分かります。** `OP_CLASS` も `OP_GETCONST` も
+    # 実行時に作るのではなく、ここから番号を読んで `TT_CLASS` を置くだけです。
+    SYMBOL_KIND_CLASS = 6
+    # クラスのインスタンス変数 (`@n`)。1 ワード目が「何番目か」
+    #
+    # **オブジェクトごとに別の場所です。** 置き場所はレシーバ (self) の
+    # プールスロットの n 番目の値スロットで、`@foo` と `$foo` が枠を
+    # 分け合う汎用グローバルとは別です。
+    #
+    # **番号はコンパイル時に決まります。** ホストは「どの irep がどの
+    # クラスのメソッドか」を知っているので、実行時に名前を探しません。
+    # トップレベルの `@foo` は self が `main` 1 つなので、今までどおり
+    # 汎用グローバル (`SYMBOL_KIND_GLOBAL`) のままです。
+    SYMBOL_KIND_IVAR = 7
+    # 組み込みクラスの名前 (`Array` / `Hash`)。1 ワード目が BUILTIN_CLASS_*
+    #
+    # **利用者の定数と区別するために要ります。** 大文字の名前は `OP_CLASS` に
+    # 出てこなければ定数として登録されるので、これが無いと `Array` が
+    # 未代入の値スロットになり、`.new` が型違いで止まります。
+    SYMBOL_KIND_BUILTIN_CLASS = 8
+
+    # --- 組み込みクラス ---
+
+    # `Array.new` / `Hash.new` のレシーバ
+    #
+    # **クラス番号とは別の空間です。** 利用者のクラスはメソッド表の行を
+    # 持ちますが、組み込みクラスは `new` だけで、表を引きません。
+    BUILTIN_CLASS_ARRAY = 1
+    BUILTIN_CLASS_HASH  = 2
+
+    # 名前 => 番号。ホストがシンボル表に載せるときに引く
+    BUILTIN_CLASSES = {
+      "Array" => BUILTIN_CLASS_ARRAY,
+      "Hash"  => BUILTIN_CLASS_HASH,
+    }.freeze
+
+    # --- クラス ---
+
+    # トップレベル (`main`) のクラス番号
+    #
+    # **トップレベルの `def` もメソッド表に入ります。** 0 行目が `main` で、
+    # `class Foo` が 1 から順に付きます。
+    CLASS_MAIN = 0
 
     # --- faRuby の設定定数 ---
     #
@@ -312,6 +364,24 @@ module FaRuby
     # **末尾に置くのは番号を振り直さずに済ませるため**です。番号はレシーバの
     # 型ごとに連続していればよく、タグの大小とは関係しません。
     METHOD_LOOP    = 27
+    # Class#new。**レシーバはクラスで、引数の数は initialize が決めます**
+    #
+    # 組み込みは引数の数を表と突き合わせますが、`new` はクラスごとに違う
+    # ので、その検査だけ飛ばして `OP_ENTER` に任せます。
+    METHOD_NEW     = 28
+    # 配列とハッシュの述語。ブロックを取る
+    #
+    # **末尾に置くのは番号を振り直さずに済ませるため**です (METHOD_LOOP と
+    # 同じ理由)。レシーバの区分は METHOD_RECEIVER_GROUPS の末尾を
+    # 「配列・ハッシュ」にして受けます。
+    #
+    # 止める条件と、止まったときの値だけが違います。
+    #   any?  真で止まって true、尽きたら false
+    #   all?  偽で止まって false、尽きたら true
+    #   none? 真で止まって false、尽きたら true
+    METHOD_ANY_P   = 29   # any?
+    METHOD_ALL_P   = 30   # all?
+    METHOD_NONE_P  = 31   # none?
 
     # レシーバが数値でなければならない範囲 (区分の先頭)
     METHOD_NUMERIC_MIN = METHOD_MOD
@@ -334,7 +404,11 @@ module FaRuby
       [METHOD_PUSH,    TT_ARRAY,   TT_ARRAY, "配列"],
       [METHOD_VALUES,  TT_HASH,    TT_HASH,  "ハッシュ"],
       [METHOD_SLICE,   TT_DEVICE,  TT_DEVICE, "デバイス参照"],
-      [nil,            TT_OBJECT,  TT_OBJECT, "self"],
+      [METHOD_LOOP,    TT_OBJECT,  TT_OBJECT, "self"],
+      [METHOD_NEW,     TT_CLASS,   TT_BUILTIN_CLASS, "クラス"],
+      # **末尾は any? / all? / none?** です。番号を振り直さずに足すため
+      # 末尾に置いたので、「それ以上すべて」の区分もここになります
+      [nil,            TT_ARRAY,   TT_HASH,   "配列・ハッシュ"],
     ].freeze
 
     # メソッド番号 => 受け付けるレシーバのタグの範囲 ([下限, 上限])
@@ -381,13 +455,22 @@ module FaRuby
       "values" => [METHOD_VALUES, 0],
       "[]"     => [METHOD_SLICE,  2],
       "loop"   => [METHOD_LOOP,   0],
+      "any?"   => [METHOD_ANY_P,  0],
+      "all?"   => [METHOD_ALL_P,  0],
+      "none?"  => [METHOD_NONE_P, 0],
+      # 引数の数は initialize が決めるので、ここの 0 は使いません
+      "new"    => [METHOD_NEW,    0],
     }.freeze
 
     # ブロックを取るメソッド。OP_SENDB でしか呼べない
     #
     # レシーバの型で並べたため連続していません。判定は 1 比較では済まず、
     # OP_SENDB / OP_SEND のどちらもこの集合を並べて振り分けます。
-    BLOCK_METHODS = [METHOD_TIMES, METHOD_UPTO, METHOD_EACH, METHOD_LOOP].freeze
+    # **`new` も入っています。** `Array.new(8) { |i| }` のためで、
+    # 利用者のクラスにブロックを渡すのは OP_SENDB の中で弾きます
+    BLOCK_METHODS = [METHOD_TIMES, METHOD_UPTO, METHOD_EACH, METHOD_LOOP,
+                     METHOD_ANY_P, METHOD_ALL_P, METHOD_NONE_P,
+                     METHOD_NEW].freeze
 
     # 番号 => 生成コードのコメントに使う名前
     #
@@ -396,9 +479,25 @@ module FaRuby
       names[code] ||= name
     end.freeze
 
+    # 述語。ブロック付きでもブロック無しでも呼べる
+    PREDICATE_METHODS = [METHOD_ANY_P, METHOD_ALL_P, METHOD_NONE_P].freeze
+
+    # ブロック付きとブロック無しの両方で呼べるもの
+    #
+    # **`new` は引数の数が違います。** `Array.new(8)` と `Array.new(8) { }`
+    # で表の数と合わないため、突き合わせを飛ばす枝が要ります。
+    #
+    # **述語は引数を取りません。** 表も 0 なので、ブロック無しの呼び出しは
+    # そのまま数が合います。`a.all?` は `a.all? { |x| x }` と同じ意味で、
+    # **中身をそのまま返すブロック**を渡したものとして回します
+    # (doc/roadmap.md「ブロック無しの述語」)。
+    BLOCK_AND_PLAIN_METHODS = [METHOD_NEW, *PREDICATE_METHODS].freeze
+
     # ブロックを取らないメソッド。OP_SEND / OP_SSEND の振り分けはこれだけを並べる
     BUILTIN_PLAIN_METHODS =
-      METHOD_NAMES.reject { |code, _| BLOCK_METHODS.include?(code) }.freeze
+      METHOD_NAMES.reject { |code, _|
+        BLOCK_METHODS.include?(code) && !BLOCK_AND_PLAIN_METHODS.include?(code)
+      }.freeze
 
     # --- ユーザー定義メソッド ---
     #

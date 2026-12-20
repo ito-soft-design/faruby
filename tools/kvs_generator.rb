@@ -17,6 +17,7 @@
 
 require_relative "vm_constants"
 require_relative "dialect"
+require_relative "features"
 require_relative "devices"
 require_relative "memory_layout"
 require_relative "opcode_table"
@@ -73,13 +74,64 @@ module FaRuby
 
     attr_reader :dialect
 
-    def initialize(level: 0, layout: MemoryLayout.default, dialect: KvsDialect.new)
+    def initialize(level: 0, layout: MemoryLayout.default, dialect: KvsDialect.new,
+                   features: Features.all)
       @lines = []
       @level = level
+      @block_path = []
+      @blocks_opened = 0
       @layout = layout
       @dialect = dialect
+      @features = features
       @devices = dialect.devices_for(layout, self)
     end
+
+    # いま開いている枝の道筋
+    #
+    # **字下げの深さだけでは兄弟の枝を見分けられません。** 枝を開くたびに
+    # 別の番号を振るので、道筋が前方一致するかどうかで「同じ流れの中か」が
+    # 分かります。アドレスを Z に載せた行が別の枝の中にあると、そこを通らずに
+    # 読むことになるため、devices がこれを見て弾きます。
+    def block_path = @block_path.dup
+
+    # この機種に載せる組み込みメソッド
+    #
+    # **ここが OP_SEND の 24% の出どころです。** 外した型のメソッド
+    # (`push` / `keys` / `<<` など) を落とすと振り分けごと消えます。
+    def plain_methods
+      BUILTIN_PLAIN_METHODS.select { |_, name| features.method?(name) }
+    end
+
+    # ブロックを取るメソッド。`each` は配列とハッシュのものなので外れ得る
+    def block_methods
+      BLOCK_METHODS.select { |code| features.method?(METHOD_NAMES.fetch(code)) }
+    end
+
+    # 述語 (any? / all? / none?) をこの機種に載せるか
+    #
+    # **1 つも無ければフレーム種別 6-8 は立ちません。** レシーバになる型
+    # (配列とハッシュ) ごと外した機種では、`OP_SEND` の枝が無いので種別を
+    # 書く場所がどこにもないからです (Q が今そうです)。
+    #
+    # **立たない種別を見る枝は OP_RETURN と反復にもあります。** そちらは
+    # メソッド番号で分かれていないので、`features` を見ないと残ります。
+    def predicates?
+      PREDICATE_METHODS.any? { |code| features.method?(METHOD_NAMES.fetch(code)) }
+    end
+
+    # 述語のフレーム種別を順に。**載せていなければ 1 つも出しません**
+    def each_predicate_kind(&)
+      return unless predicates?
+
+      MemoryLayout::PREDICATE_FRAME_KINDS.each(&)
+    end
+
+    # この機種に載せる機能 (tools/features.rb)
+    #
+    # **外した型の枝は生成しません。** かさばっているのは命令そのもの
+    # ではなく、`OP_SEND` や `OP_GETIDX` のような共有する命令の中の型
+    # ごとの枝だからです。
+    attr_reader :features
 
     # この機種で指せるビットデバイス
     #
@@ -176,8 +228,16 @@ module FaRuby
     end
     alias comment note
 
-    def indent = @level += 1
-    def dedent = @level -= 1
+    def indent
+      @level += 1
+      @blocks_opened += 1
+      @block_path << @blocks_opened
+    end
+
+    def dedent
+      @level -= 1
+      @block_path.pop
+    end
 
     # 命令ごとにインデックスレジスタの割り当てをリセットする
     def begin_instruction = devices.forget_slots
@@ -206,6 +266,19 @@ module FaRuby
       dedent
       line "END IF"
     end
+
+    # 範囲に入っているか / 外れているか
+    #
+    # **比較は `AND` / `OR` でつなげます。括弧が要るだけ**で、どちらの
+    # 演算子も比較より優先度が高いためです。KV スクリプトも ST も同じ書き方で
+    # 通ります (ST では比較が BOOL になるので論理演算になります)。
+    #
+    # **2026-11-27 まで入れ子の IF で書いていました。** 「KV スクリプトに AND が
+    # 無い」という 2026-09-06 のコメントを確かめずに信じていたためです。
+    # 1 か所 2 行 (内側の IF と END IF) 浮きます。
+    def in_range(expr, min, max) = "(#{expr} >= #{min}) AND (#{expr} <= #{max})"
+
+    def out_of_range(expr, min, max) = "(#{expr} < #{min}) OR (#{expr} > #{max})"
 
     # --- 値 (KV スクリプトの式文字列を返す) ---
 
@@ -476,6 +549,11 @@ module FaRuby
       line "Z3 = Z6"
       copy_slot(from: slot_on(3), to: slot)
       dedent
+      chain_head(false, "Z1 = #{SYMBOL_KIND_IVAR}")
+      indent
+      ivar_addr_into(3)
+      copy_slot(from: slot_on(3), to: slot)
+      dedent
       chain_head(false, "Z1 = #{SYMBOL_KIND_FAMILY}")
       indent
       assign_device_ref(slot)
@@ -512,11 +590,9 @@ module FaRuby
         note "1 スロットに収まらない桁数"
         vm_error(heap_code)
       end
-      note "プールの空きスロットを取る。返さないので使い切ったら止まる"
-      if_("#{state(layout.array_sp_addr)} >= #{layout.max_arrays}") { vm_error(heap_code) }
+      alloc_check(heap_code)
 
-      line "Z3 = #{state(layout.array_sp_addr)} * #{layout.array_slot_words} + " \
-           "#{block_offset(layout.array_pool_base)}"
+      alloc_header_into(3)
       line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = #{str_temp}"
       note "ワード単位で写す。並びが同じなので詰め替えは要らない"
       line "#{str_limit} = #{str_temp} + 1"
@@ -556,9 +632,7 @@ module FaRuby
         devices.high_byte_of("Z7")
         line "#{word_at(4, 0)} = Z7 * 256"
       end
-      line "#{slot.value} = #{state(layout.array_sp_addr)}   ' スロット番号"
-      line "#{slot.tag} = #{TT_STRING}"
-      line "#{state(layout.array_sp_addr)} = #{state(layout.array_sp_addr)} + 1"
+      alloc_commit(slot, TT_STRING)
     end
 
     def store_reg_into_global(sym_operand, src)
@@ -571,34 +645,28 @@ module FaRuby
       line "Z3 = Z6"
       copy_slot(from: slot, to: slot_on(3))
       dedent
+      chain_head(false, "Z1 = #{SYMBOL_KIND_IVAR}")
+      indent
+      ivar_addr_into(3)
+      copy_slot(from: slot, to: slot_on(3))
+      dedent
       chain_head(false, "Z1 = #{SYMBOL_KIND_FAMILY}")
       indent
       note "デバイス族そのものへの代入 ($DM = 1) は意味を持たない"
       vm_error(0x16)
       dedent
-      chain_head(false, "#{slot.tag} = #{TT_STRING}")
-      indent
-      store_string_into_device(slot, 0x16)
-      dedent
-      chain_head(false, "#{slot.tag} = #{TT_ARRAY}")
-      indent
-      store_array_into_device(slot, 0x16)
-      dedent
-      chain_head(false, "#{slot.tag} = #{TT_HASH}")
-      indent
-      note "ハッシュはデバイスへ写せない。鍵の並べ方が決まらない"
-      vm_error(0x16)
-      dedent
-      line "ELSE"
-      indent
-      if_("Z8 >= #{ACCESS_STR}") do
-        note "文字列の桁 (T) に文字列以外を書こうとした"
-        vm_error(0x16)
+      # **桁の検査はここでは枝ではなく `ELSE` の中です。** 連枝の続きなので
+      # 枝が全部外れても閉じる必要があり、閉じるのは呼ぶ側です
+      write_value_branches(slot, 0x16, first: false, width_branch: false) do
+        if features.strings?
+          if_("Z8 >= #{ACCESS_STR}") do
+            note "文字列の桁 (T) に文字列以外を書こうとした"
+            vm_error(0x16)
+          end
+        end
+        prepare_write_scratches(slot)
+        device_dispatch(:write, slot: slot, error_code: 0x16)
       end
-      prepare_write_scratches(slot)
-      device_dispatch(:write, slot: slot, error_code: 0x16)
-      dedent
-      line "END IF"
     end
 
     # 文字列をデバイスへ書く
@@ -701,22 +769,32 @@ module FaRuby
       line "IF #{ref.tag} = #{TT_DEVICE} THEN"
       indent
       device_ref_lookup(ref, index.value, error_code)
-      if_else_block("Z8 >= #{ACCESS_STR}") { load_string_from_device(ref, error_code, heap_code) }
-      device_dispatch(:read, slot: ref, error_code: error_code)
-      end_block
+      if features.strings?
+        if_else_block("Z8 >= #{ACCESS_STR}") { load_string_from_device(ref, error_code, heap_code) }
+        device_dispatch(:read, slot: ref, error_code: error_code)
+        end_block
+      else
+        device_dispatch(:read, slot: ref, error_code: error_code)
+      end
       dedent
-      line "ELSE IF #{ref.tag} = #{TT_ARRAY} THEN"
-      indent
-      load_array_index(ref, index)
-      dedent
-      line "ELSE IF #{ref.tag} = #{TT_HASH} THEN"
-      indent
-      load_hash_index(ref, index)
-      dedent
-      line "ELSE IF #{ref.tag} = #{TT_STRING} THEN"
-      indent
-      load_string_index(ref, index, heap_code)
-      dedent
+      if features.arrays?
+        line "ELSE IF #{ref.tag} = #{TT_ARRAY} THEN"
+        indent
+        load_array_index(ref, index)
+        dedent
+      end
+      if features.hashes?
+        line "ELSE IF #{ref.tag} = #{TT_HASH} THEN"
+        indent
+        load_hash_index(ref, index)
+        dedent
+      end
+      if features.strings?
+        line "ELSE IF #{ref.tag} = #{TT_STRING} THEN"
+        indent
+        load_string_index(ref, index, heap_code)
+        dedent
+      end
       line "ELSE IF #{ref.tag} = #{TT_INTEGER} THEN"
       indent
       load_integer_bit(ref, index, error_code)
@@ -749,7 +827,51 @@ module FaRuby
       end_block
     end
 
-    # R[a][R[a+1]] = R[a+2]
+    # デバイスへ書く値の型で分ける
+    #
+    # **外した型の枝は出しません。** 全部外れると分岐そのものが消え、
+    # 数値をそのまま書くだけになります (Q で 1 割ほど効きます)。
+    # `first:` が偽なら、外側の連枝がすでに開いています (`OP_SETGV` は種別の
+    # 連枝の続きです)。その場合は枝が全部外れても `ELSE` を閉じる必要があります。
+    def write_value_branches(value, error_code, first: true, width_branch: true, &plain)
+      branches = []
+      if features.strings?
+        branches << ["#{value.tag} = #{TT_STRING}", -> { store_string_into_device(value, error_code) }]
+      end
+      if features.arrays?
+        branches << ["#{value.tag} = #{TT_ARRAY}", -> { store_array_into_device(value, error_code) }]
+      end
+      if features.hashes?
+        branches << ["#{value.tag} = #{TT_HASH}", lambda {
+          note "ハッシュはデバイスへ写せない。鍵の並べ方が決まらない"
+          vm_error(error_code)
+        }]
+      end
+      if features.strings? && width_branch
+        branches << ["Z8 >= #{ACCESS_STR}", lambda {
+          note "文字列の桁 (T) に文字列以外を書こうとした"
+          vm_error(error_code)
+        }]
+      end
+
+      # 枝が無く、連枝も開いていなければ分岐そのものが要らない
+      return plain.call if branches.empty? && first
+
+      branches.each do |condition, body|
+        chain_head(first, condition)
+        first = false
+        indent
+        body.call
+        dedent
+      end
+      line "ELSE"
+      indent
+      plain.call
+      dedent
+      line "END IF"
+    end
+
+# R[a][R[a+1]] = R[a+2]
     def store_device_index(name, error_code, heap_code)
       ref = reg_slot(name)
       index = reg_next_slot(name)
@@ -758,39 +880,23 @@ module FaRuby
       line "IF #{ref.tag} = #{TT_DEVICE} THEN"
       indent
       device_ref_lookup(ref, index.value, error_code)
-      chain_head(true, "#{value.tag} = #{TT_STRING}")
-      indent
-      store_string_into_device(value, error_code)
+      write_value_branches(value, error_code) do
+        prepare_write_scratches(value)
+        device_dispatch(:write, slot: value, error_code: error_code)
+      end
       dedent
-      chain_head(false, "#{value.tag} = #{TT_ARRAY}")
-      indent
-      store_array_into_device(value, error_code)
-      dedent
-      chain_head(false, "#{value.tag} = #{TT_HASH}")
-      indent
-      note "ハッシュはデバイスへ写せない。鍵の並べ方が決まらない"
-      vm_error(error_code)
-      dedent
-      chain_head(false, "Z8 >= #{ACCESS_STR}")
-      indent
-      note "文字列の桁 (T) に文字列以外を書こうとした"
-      vm_error(error_code)
-      dedent
-      line "ELSE"
-      indent
-      prepare_write_scratches(value)
-      device_dispatch(:write, slot: value, error_code: error_code)
-      dedent
-      line "END IF"
-      dedent
-      line "ELSE IF #{ref.tag} = #{TT_ARRAY} THEN"
-      indent
-      store_array_index(ref, index, value, error_code, heap_code)
-      dedent
-      line "ELSE IF #{ref.tag} = #{TT_HASH} THEN"
-      indent
-      store_hash_index(ref, index, value, heap_code)
-      dedent
+      if features.arrays?
+        line "ELSE IF #{ref.tag} = #{TT_ARRAY} THEN"
+        indent
+        store_array_index(ref, index, value, error_code, heap_code)
+        dedent
+      end
+      if features.hashes?
+        line "ELSE IF #{ref.tag} = #{TT_HASH} THEN"
+        indent
+        store_hash_index(ref, index, value, heap_code)
+        dedent
+      end
       line "ELSE"
       indent
       note "デバイス参照・配列・ハッシュ以外への添字代入は未対応"
@@ -874,15 +980,12 @@ module FaRuby
         note "そこまで文字が無い。範囲外は nil (Ruby と同じ)"
         set_slot_nil(ref)
       end
-      note "プールの空きスロットを取る。返さないので使い切ったら止まる"
-      if_("#{state(layout.array_sp_addr)} >= #{layout.max_arrays}") { vm_error(heap_code) }
-      string_header_into(3, state(layout.array_sp_addr))
+      alloc_check(heap_code)
+      string_header_into(3, gc_found)
       line "#{scratch32} = 0   ' 新しいスロットは空から始める"
       line "#{scratch32_b} = #{str_found_end} - #{str_found}   ' その文字のバイト数"
       append_string_bytes(source_offset: str_found)
-      line "#{ref.value} = #{state(layout.array_sp_addr)}   ' スロット番号"
-      line "#{ref.tag} = #{TT_STRING}"
-      line "#{state(layout.array_sp_addr)} = #{state(layout.array_sp_addr)} + 1"
+      alloc_commit(ref, TT_STRING)
       end_block
       dedent
       line "END IF"
@@ -957,8 +1060,14 @@ module FaRuby
     # 転送するたびに変わるため、生成コードに焼き込むことはできません。
     def reset_to_top_irep
       note "実行中の irep をトップレベル (0番) に戻す"
+      # **旗を落とすのは必須です。** ここは以前レジスタファイルの先頭で、
+      # 配置を変えた PLC には R[0] の型タグ (10) が残っていました。立った
+      # ままだと最初の命令で b を 2 バイト読み、以降の切れ目が全部ずれます
+      # (実機で「未知のオペコード 134」になりました)
+      line "#{ext2} = 0      ' OP_EXT2 の旗"
       line "#{state(layout.frame_sp_addr)} = 0      ' 呼び出しの深さ"
-      line "#{state(layout.array_sp_addr)} = 0      ' 配列プールの空き先頭"
+      line "#{array_sp} = 0      ' 配列プールの空き先頭"
+      line "#{gc_cursor} = #{layout.max_arrays}      ' 空き表は空 (走査してから配る)"
       line "#{state(layout.reg_base_addr)} = #{layout.offset_of(layout.reg_file_base)}" \
            "      ' レジスタ窓の先頭"
       line "#{state(layout.cur_irep_addr)} = 0"
@@ -1008,6 +1117,99 @@ module FaRuby
       end
     end
 
+    # インスタンス変数 n 番目の値スロットのアドレスを Z<z> に置く
+    #
+    # **置き場所は self (R[0]) が持っているスロット**です。値は スロット + 1
+    # なので 1 引きます (0 は main)。何番目かはシンボル表の 1 ワード目
+    # (Z5) に入っていて、ホストがコンパイル時に解決しています。
+    def ivar_addr_into(z)
+      note "インスタンス変数はレシーバの中。self のスロットの Z5 番目"
+      self_slot = devices.reg_slot([:reg_self, :ivar], "0", z: Z_VALUE)
+      line "Z#{z} = (#{self_slot.word(0)} - 1) * #{layout.array_slot_words} + " \
+           "#{block_offset(layout.array_pool_base)} + #{MemoryLayout::ARRAY_HEADER_WORDS}"
+      line "Z#{z} = Z#{z} + Z5 * #{SLOT_WORDS}"
+    end
+
+# R[a] = クラス (OP_CLASS / OP_GETCONST)
+    #
+    # **実行時にクラスを作りません。** ホストがコンパイル時に番号を振って
+    # シンボル表の 1 ワード目に入れてあるので、読んで置くだけです。
+    def load_class(name, sym_name, error_code)
+      method_table_lookup(sym_name)
+      if_("Z4 <> #{SYMBOL_KIND_CLASS}") do
+        note "クラス名でないシンボルを定数として読もうとした"
+        vm_error(error_code)
+      end
+      dest = reg_slot(name)
+      line "#{dest.value} = Z5   ' クラス番号"
+      line "#{dest.tag} = #{TT_CLASS}"
+    end
+
+    # R[a] = 定数 (OP_GETCONST)
+    #
+    # **クラス名と利用者の定数が同じ命令で来ます。** `Counter.new` の
+    # `Counter` も `LIMIT` も `OP_GETCONST` なので、シンボルの種別で分けます。
+    # ホスト側は `OP_CLASS` に出てきた名前だけをクラスとして登録するので、
+    # 残りは定数です (tools/plc_codegen.rb)。
+    #
+    # **定数は汎用グローバルのスロットに置いてあります。** 読み方は `$foo` と
+    # 同じで、VM に新しい置き場は要りません。
+    # **アドレスは `global_reg_slot` で取ります。** `reg_slot` はレジスタの
+    # アドレスを Z1 に置くので、`device_table_lookup` が Z1 に入れた**種別を
+    # 潰します。** 実機で ERROR=3 になりました — シミュレータは Z を持たない
+    # ので、この形は生成コードを読むまで分かりません
+    # (test_kvs_generator.rb が見ています)。
+    def load_constant(name, sym_name, error_code)
+      device_table_lookup(sym_name)
+      dest = global_reg_slot(name)
+      if_else_block("Z1 = #{SYMBOL_KIND_CLASS}") do
+        note "クラス名。実行時に作らないので番号を置くだけ"
+        line "#{dest.value} = Z5   ' クラス番号"
+        line "#{dest.tag} = #{TT_CLASS}"
+      end
+      if_else_block("Z1 = #{SYMBOL_KIND_BUILTIN_CLASS}") do
+        note "組み込みクラス (Array / Hash)。番号を置くだけ"
+        line "#{dest.value} = Z5   ' 組み込みクラス番号"
+        line "#{dest.tag} = #{TT_BUILTIN_CLASS}"
+      end
+      if_else_block("Z1 = #{SYMBOL_KIND_GLOBAL}") do
+        note "定数は値スロット。型タグごと写す"
+        line "Z3 = Z6"
+        copy_slot(from: slot_on(3), to: dest)
+      end
+      note "クラスでも定数でもないシンボルを定数として読もうとした"
+      vm_error(error_code)
+      end_block
+      end_block
+      end_block
+    end
+
+    # クラス本体を R[a] を self として実行する (OP_EXEC)
+    #
+    # **メソッド呼び出しと同じ経路です。** 窓を R[a] までずらすので、本体から
+    # 見た R[0] が R[a] (そのクラス) になり、中の OP_TCLASS がそれを読みます。
+    def exec_class_body(name, child_name, error_code, depth_code)
+      child_irep_into(scratch_lo, child_name, error_code)
+      line "Z5 = #{scratch_lo}   ' クラス本体の irep"
+      push_frame(depth_code, "#{operand(name)} * #{SLOT_WORDS}",
+                 outer: MemoryLayout::FRAME_NONE)
+      line "#{state(layout.call_argc_addr)} = 0"
+      switch_to_irep("Z5", depth_code)
+      line "#{pc} = 0"
+    end
+
+    # R[a] = self (OP_TCLASS)
+    #
+    # **クラス本体ではそのクラスになります。** OP_EXEC が窓をずらしているので
+    # R[0] がそのクラスで、トップレベルでは main (TT_OBJECT の 0) です。
+    def target_class(name)
+      note "定義先は self。クラス本体ではそのクラス、トップレベルでは main"
+      self_slot = devices.reg_slot([:reg_self, name], "0", z: Z_VALUE)
+      dest = reg_slot(name)
+      line "#{dest.value} = #{self_slot.value}"
+      line "#{dest.tag} = #{self_slot.tag}"
+    end
+
     # メソッド表に symbols[b] = R[a+1] を登録する (OP_DEF)
     #
     # 名前はホスト側でユーザー定義メソッド ID に解決済みです。シンボル表は
@@ -1024,8 +1226,9 @@ module FaRuby
       end
       body = reg_next_slot(name)
       if_("#{body.tag} <> #{TT_PROC}") { vm_error(error_code) }
-      note "メソッド表 (ID => 本体の irep 番号)"
-      line "Z3 = Z5 + #{layout.offset_of(layout.method_table_base)} + Z#{Z_INSTANCE}"
+      note "メソッド表 (クラス × 名前 => 本体の irep 番号)"
+      class_row_into(6, name)
+      line "Z3 = Z6 + Z5 + #{layout.offset_of(layout.method_table_base)} + Z#{Z_INSTANCE}"
       line "#{word_at(3)} = #{body.word(0)}"
       note "OP_DEF の戻り値はメソッド名の Symbol。トップレベルでは捨てられる"
       dest = reg_slot(name)
@@ -1055,7 +1258,8 @@ module FaRuby
         note "組み込みでもユーザー定義でもない"
         vm_error(unknown_code)
       end
-      line "Z3 = Z6 + #{layout.offset_of(layout.method_table_base)} + Z#{Z_INSTANCE}"
+      class_row_into(7, name)
+      line "Z3 = Z7 + Z6 + #{layout.offset_of(layout.method_table_base)} + Z#{Z_INSTANCE}"
       line "Z5 = #{word_at(3)}   ' 本体の irep 番号"
       if_("Z5 = #{METHOD_UNDEFINED}") do
         note "まだ def が実行されていない"
@@ -1119,18 +1323,337 @@ module FaRuby
     # 実体は配列プールのスロットに置き、レジスタにはスロット番号だけを
     # 入れます。スロットは順に渡して返しません。使い切ったら止まります。
     #
+    # --- 配列プールの確保 ---
+    #
+    # **確保はこの 4 つを通します。** 以前は 9 箇所が同じ 3 行を書いていて、
+    # 回収 (GC) を入れるなら 9 箇所に同じものを展開することになっていました
+    # ([簡易 GC](../doc/gc.md))。
+    #
+    # いまは案 2 (順に渡して返さない) なので中身は変わりません。
+    #
+    #   alloc_check         空きがあるか。無ければ止まる
+    #   alloc_check_pair    2 つ要るとき (ハッシュ)
+    #   alloc_header_into   取るスロットの見出しのアドレスを Z に載せる
+    #   alloc_commit        スロット番号と型タグを入れ、ARRAY_SP を進める
+    #
+    # **使う Z は引数です。** 確保の場所ごとに空いている Z が違い、共通には
+    # できません。文字列の作業場所を VM 状態に置いてあるのと同じ事情です。
+
+    def array_sp    = state(layout.array_sp_addr)
+    def gc_found    = state(layout.gc_found_addr)
+    def gc_slot     = state(layout.gc_slot_addr)
+    def gc_tag      = state(layout.gc_tag_addr)
+    def gc_saved_z6 = state(layout.gc_saved_z6_addr)
+    def gc_saved_z7 = state(layout.gc_saved_z7_addr)
+    def gc_changed  = state(layout.gc_changed_addr)
+    def gc_pinned   = state(layout.gc_pinned_addr)
+    def gc_pass     = state(layout.gc_pass_addr)
+    def gc_header   = state(layout.gc_header_addr)
+    def gc_elem     = state(layout.gc_elem_addr)
+    def gc_limit    = state(layout.gc_limit_addr)
+    def gc_cursor   = state(layout.gc_cursor_addr)
+
+    # これから使うスロットを決める。**空き表から配り、尽きたときだけ走査する**
+    #
+    # **走査は確保ごとではありません。** 前の走査で印の付かなかった枠を順に
+    # 配り、配り切ったときに初めてもう一度走査します。`ARRAY_SP` は一度上限に
+    # 届くと戻らないので、ここを「毎回走査」にすると確保のたびに全走査が
+    # 乗ります — 実機で 1 スキャンが 5-10 倍になります (doc/gc.md)。
+    #
+    # **走査のあとに死んだものは次の走査まで空きません。** 安全側に外すだけで、
+    # 生きているものを配ることはありません。プールを指す参照は確保でしか
+    # 生まれないので、空き表が古くなっても指されている枠は入ってきません。
+    def alloc_check(error_code)
+      note "プールの空きスロットを決める"
+      if_else_block("#{array_sp} >= #{layout.max_arrays}") do
+        note "順に渡すぶんは尽きた。前の走査が残した空き表から配る"
+        gc_take_free
+        if_("#{gc_found} >= #{layout.max_arrays}") do
+          note "空き表も尽きた。**ここで初めて走査する**"
+          collect_pool
+          gc_take_free
+          if_("#{gc_found} >= #{layout.max_arrays}") do
+            note "全スロットが生きている。回収しても足りない"
+            vm_error(error_code)
+          end
+        end
+      end
+      note "まだ順に渡せる"
+      line "#{gc_found} = #{array_sp}"
+      end_block
+    end
+
+    def alloc_header_into(z)
+      line "Z#{z} = #{gc_found} * #{layout.array_slot_words} + " \
+           "#{block_offset(layout.array_pool_base)}"
+    end
+
+    # offset はスロット番号に足す数。**オブジェクトだけ +1 します** —
+    # 値 0 がトップレベルの self (main) なので、スロット 0 と区別が付きません
+    def alloc_commit(slot, type_tag, offset: 0)
+      suffix = offset.zero? ? "" : " + #{offset}"
+      comment = offset.zero? ? "スロット番号" : "スロット番号 + #{offset}"
+      line "#{slot.value} = #{gc_found}#{suffix}   ' #{comment}"
+      line "#{slot.tag} = #{type_tag}"
+      alloc_bump
+    end
+
+    # **順に渡したぶんだけ ARRAY_SP を進めます。** 回収で返ってきたスロットは
+    # ARRAY_SP より手前なので動かしません。
+    #
+    # **1 つの命令で 2 つ取るときは 1 つめの直後に呼びます** (ハッシュ)。
+    # 進めないままだと 2 つめが同じスロットを受け取ります。
+    def alloc_bump
+      note "順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない"
+      if_("#{gc_found} = #{array_sp}") { line "#{array_sp} = #{array_sp} + 1" }
+    end
+
+    # --- 回収 (GC) ---
+    #
+    # **使い切ったときだけ走ります。** 生きているスロットに印を付け、印の
+    # 付かなかったものを 1 つ返します。見つからなければ呼ぶ側が止めます。
+    # 案 2 (順に渡して返さない) と意味は変わりません — エラーで止まっていた
+    # ところが止まらなくなるだけです (doc/heap.md)。
+    #
+    # **ルートからの直接参照だけでは足りません。** オブジェクトのインスタンス
+    # 変数・ハッシュの要素・入れ子の配列はプールの中から他のスロットを指す
+    # ので、印の付いたスロットの中身も辿ります。辿らないと生きているものを
+    # 回収し、**エラーも出さずに値が変わります** (doc/gc.md)。
+    #
+    # **Z6 と Z7 を借りて返します。** 確保の場所ごとに空いている Z が違う
+    # ため、ここで退避・復元します (文字列が Z3 を借りるのと同じ手)。
+    def collect_pool
+      note "--- 回収 (使い切ったときだけ走る) ---"
+      note "アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う"
+      line "#{gc_saved_z6} = Z6"
+      line "#{gc_saved_z7} = Z7"
+
+      gc_clear_marks
+      gc_mark_roots
+      gc_propagate
+
+      note "**印はここから空き表になる。** しおりを先頭へ戻す"
+      line "#{gc_cursor} = 0"
+
+      note "借りた Z を返す"
+      line "Z6 = #{gc_saved_z6}"
+      line "Z7 = #{gc_saved_z7}"
+    end
+
+    # 印を消す。**見出しの予備ワードを使う** (+0 は要素数なので触れない)
+    def gc_clear_marks
+      note "印と走査済みを消す"
+      line "FOR #{gc_slot} = 0 TO #{layout.max_arrays - 1}"
+      indent
+      gc_slot_header_into(6)
+      line "#{word_at(6, MemoryLayout::SLOT_MARK)} = 0"
+      line "#{word_at(6, MemoryLayout::SLOT_SCANNED)} = 0"
+      dedent
+      line "NEXT"
+    end
+
+    # 到達性を伝播する
+    #
+    # **印の付いたスロットの中身も辿ります。** オブジェクトのインスタンス
+    # 変数・ハッシュの要素・入れ子の配列が、プールの中から他のスロットを
+    # 指すためです。ここが無いと生きているものを回収します。
+    #
+    # **印が増えなくなるまで回します。** 1 周で届かないのは、番号の小さい
+    # スロットが大きいスロットから指されている形です。走査済みの印がある
+    # ので同じスロットを 2 度は見ず、**最悪 max_arrays 周**で止まります。
+    def gc_propagate
+      note "到達性を伝播する。印の付いたスロットの中身も辿る"
+      note "**印が増えなくなったら空回りします。** 最悪 #{layout.max_arrays} 周"
+      note "**BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を"
+      note "抜けるだけですが、エラーの BREAK と見分けが付かなくなります"
+      note "ルート走査で印が付いているので 1 周は回す"
+      line "#{gc_changed} = 1"
+      line "FOR #{gc_pass} = 0 TO #{layout.max_arrays - 1}"
+      indent
+      if_("#{gc_changed} <> 0") do
+        line "#{gc_changed} = 0"
+        line "FOR #{gc_slot} = 0 TO #{layout.max_arrays - 1}"
+        indent
+        gc_scan_one
+        dedent
+        line "NEXT"
+      end
+      dedent
+      line "NEXT"
+    end
+
+    # 印の付いたスロット 1 つの中身を辿る
+    def gc_scan_one
+      gc_slot_header_into(6)
+      note "見出しのアドレスを覚える。印を付けるときに Z6 が壊れる"
+      line "#{gc_header} = Z6"
+      line "#{gc_tag} = #{word_at(6, MemoryLayout::SLOT_MARK)}"
+      if_("#{gc_tag} <> 0") do
+        if_("#{word_at(6, MemoryLayout::SLOT_SCANNED)} = 0") do
+          line "#{word_at(6, MemoryLayout::SLOT_SCANNED)} = 1"
+          note "文字列の中身はバイト列。辿らない"
+          if_("#{gc_tag} <> #{TT_STRING}") do
+            if_else_block("#{gc_tag} = #{TT_OBJECT}") do
+              note "インスタンス変数は容量いっぱい使う"
+              line "#{gc_limit} = #{layout.max_array_len}"
+            end
+            note "配列は要素数まで"
+            line "#{gc_limit} = #{word_at(6, MemoryLayout::ARRAY_LENGTH)}"
+            end_block
+            note "**要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと"
+            note "して読むと、前に入っていた文字列のバイト列が型タグに見え、"
+            note "プールの外へ印を書きに行くことがある"
+            note "符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける"
+            if_("#{gc_limit} > 0") do
+              line "#{gc_limit} = #{gc_limit} - 1"
+              note "要素は値スロットの並び。ルートと同じ手で印を付ける"
+              line "FOR #{gc_elem} = 0 TO #{gc_limit}"
+              indent
+              line "Z7 = #{gc_header} + #{MemoryLayout::ARRAY_HEADER_WORDS} + " \
+                   "#{gc_elem} * #{SLOT_WORDS}"
+              gc_mark_from_slot
+              dedent
+              line "NEXT"
+            end
+          end
+        end
+      end
+    end
+
+    # ルート走査
+    #
+    # **レジスタと汎用グローバルは同じ値スロットの並びです。** 1 つの FOR で
+    # 回し、番号で先頭を切り替えます。間にある呼び出しスタックとメソッド表は
+    # 値スロットではないので、まとめて舐めるとタグに見える値を拾います。
+    #
+    # **レジスタは窓ではなく全部見ます。** 窓の外に残っている外側のフレームの
+    # 値も、戻ったときに使うので生きています。
+    def gc_mark_roots
+      note "ルート。レジスタ全 #{layout.max_regs} 個と汎用グローバル #{layout.max_globals} 個"
+      note "**窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている"
+      line "FOR #{gc_slot} = 0 TO #{layout.max_regs + layout.max_globals - 1}"
+      indent
+      if_else_block("#{gc_slot} < #{layout.max_regs}") do
+        line "Z7 = #{gc_slot} * #{SLOT_WORDS} + #{block_offset(layout.reg_file_base)}"
+      end
+      line "Z7 = (#{gc_slot} - #{layout.max_regs}) * #{SLOT_WORDS} + " \
+           "#{block_offset(layout.general_global_base)}"
+      end_block
+      gc_mark_from_slot
+      dedent
+      line "NEXT"
+
+      note "確保してレジスタへ書くまでのスロット。**まだどこからも届かない**"
+      note "1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し"
+      if_("#{gc_pinned} > 0") do
+        gc_mark_slot("#{gc_pinned} - 1", TT_ARRAY)
+      end
+    end
+
+    # Z7 の値スロットが指しているスロットに印を付ける
+    #
+    # **プールを指す型タグは TT_STRING から TT_OBJECT まで連続しています。**
+    # 範囲に入っているかを 1 つの条件で見ます (`in_range`)。
+    #
+    # **ここが回収の中でいちばん数の多い場所です。** 確保のたびに展開されるので、
+    # 入れ子をほどいた 2 行が 1 ファイルに何十回も効きます。
+    def gc_mark_from_slot
+      line "#{gc_tag} = #{word_at(7, SLOT_TYPE_OFFSET)}"
+      if_(in_range(gc_tag, TT_STRING, TT_OBJECT)) do
+        chain_head(true, "#{gc_tag} = #{TT_HASH}")
+        indent
+        note "鍵と値で 2 本。**どちらも配列として印を付ける。**"
+        note "中身が値スロットの並びで、読み方はふつうの配列と同じ"
+        gc_mark_slot(word_at(7, SLOT_VALUE_OFFSET), TT_ARRAY)
+        gc_mark_slot(word_at(7, SLOT_VALUE_OFFSET + 1), TT_ARRAY)
+        dedent
+        chain_head(false, "#{gc_tag} = #{TT_OBJECT}")
+        indent
+        note "**値は スロット + 1。** 0 は main でスロットを持たない"
+        if_("#{word_at(7, SLOT_VALUE_OFFSET)} > 0") do
+          gc_mark_slot("#{word_at(7, SLOT_VALUE_OFFSET)} - 1", TT_OBJECT)
+        end
+        dedent
+        line "ELSE"
+        indent
+        note "文字列と配列。値がそのままスロット番号"
+        gc_mark_slot(word_at(7, SLOT_VALUE_OFFSET), gc_tag)
+        dedent
+        line "END IF"
+      end
+    end
+
+    # スロット番号 number の見出しに印 (型タグ) を書く
+    #
+    # **まだ印の無いものにだけ書きます。** 付いている印を上から書くと、
+    # ハッシュ経由で配列として印を付けたものを別の型に変えてしまいます。
+    # 新しく付いたときだけ `GC_CHANGED` を立て、伝播を続けるかの判断にします。
+    def gc_mark_slot(number, type_tag)
+      line "Z6 = (#{number}) * #{layout.array_slot_words} + " \
+           "#{block_offset(layout.array_pool_base)}"
+      if_("#{word_at(6, MemoryLayout::SLOT_MARK)} = 0") do
+        line "#{word_at(6, MemoryLayout::SLOT_MARK)} = #{type_tag}"
+        line "#{gc_changed} = 1"
+      end
+    end
+
+    # 空き表から 1 つ配る (印の付かなかったスロットを 1 つ探す)
+    #
+    # **しおりから先だけ見ます。** 配る順は増える一方なので、しおりより手前に
+    # 空きは残っていません (生きているか、配ったか)。0 から舐め直すと
+    # `max_arrays` 枠ぶんの検査が確保のたびに乗ります — **i8080 ではこれが
+    # 2 番目の山でした** (902 → 607 ms)。
+    #
+    # **番号の小さいほうから取ります。** 入れ子は内側が先に確保されて小さい
+    # 番号になるので、その並びを崩さないほうが到達性の伝播が 1 周で済みます。
+    #
+    # **BREAK は使いません。** 見つけたかどうかの比較で足りるので、FOR を
+    # 抜ける命令の機種差を持ち込まずに済みます。
+    #
+    # **Z6 を借りて返します。** 走査の外からも呼ぶので、ここでも退避します。
+    # 走査のすぐ後に呼ぶぶんは退避が二重になりますが、入れ子ではないので
+    # (走査が先に返している) 同じ退避先を使い回せます。
+    def gc_take_free
+      note "空き表から配る。#{layout.max_arrays} なら尽きた印"
+      line "#{gc_found} = #{layout.max_arrays}"
+      note "アドレスを載せる Z を 1 本借りる"
+      line "#{gc_saved_z6} = Z6"
+      note "しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする"
+      if_("#{gc_cursor} < #{layout.max_arrays}") do
+        line "FOR #{gc_slot} = #{gc_cursor} TO #{layout.max_arrays - 1}"
+        indent
+        note "見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す"
+        gc_slot_header_into(6)
+        note "**まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に"
+        if_("(#{gc_found} >= #{layout.max_arrays}) AND " \
+            "(#{word_at(6, MemoryLayout::SLOT_MARK)} = 0)") do
+          line "#{gc_found} = #{gc_slot}"
+        end
+        dedent
+        line "NEXT"
+      end
+      note "しおりを次へ。見つからなければ上限の先 = 空き表は空"
+      line "#{gc_cursor} = #{gc_found} + 1"
+      note "借りた Z を返す"
+      line "Z6 = #{gc_saved_z6}"
+    end
+
+    # 走査中のスロット (GC_SLOT) の見出しのアドレスを Z に載せる
+    def gc_slot_header_into(z)
+      line "Z#{z} = #{gc_slot} * #{layout.array_slot_words} + " \
+           "#{block_offset(layout.array_pool_base)}"
+    end
+
     # OP_ARRAY は dest と first が同じレジスタなので、**要素を写し終えて
     # から R[dest] を書きます。**
     def new_array(dest_name, first_name, count_name, error_code)
-      note "プールの空きスロットを取る。返さないので使い切ったら止まる"
-      if_("#{state(layout.array_sp_addr)} >= #{layout.max_arrays}") { vm_error(error_code) }
+      alloc_check(error_code)
       if_("#{operand(count_name)} > #{layout.max_array_len}") do
         note "1 スロットの容量を超える要素数"
         vm_error(error_code)
       end
       note "スロットの見出し"
-      line "Z2 = #{state(layout.array_sp_addr)} * #{layout.array_slot_words} + " \
-           "#{block_offset(layout.array_pool_base)}"
+      alloc_header_into(2)
       line "#{word_at(2, MemoryLayout::ARRAY_LENGTH)} = #{operand(count_name)}"
       note "要素を写す。要素数 0 (空配列) では引き算もしない"
       note "EM は16ビット符号なしのため、0 - 1 は 65535 になり得る"
@@ -1148,9 +1671,7 @@ module FaRuby
         line "NEXT"
       end
       dest = reg_slot(dest_name)
-      line "#{dest.value} = #{state(layout.array_sp_addr)}   ' スロット番号"
-      line "#{dest.tag} = #{TT_ARRAY}"
-      line "#{state(layout.array_sp_addr)} = #{state(layout.array_sp_addr)} + 1"
+      alloc_commit(dest, TT_ARRAY)
     end
 
     # 既に Z に載っている先頭アドレスを値スロットとして扱う
@@ -1176,15 +1697,13 @@ module FaRuby
       note "文字列は値スロットに入らない。位置とバイト数だけが入っている"
       line "Z3 = #{src.word(0)}   ' 文字列領域の位置 (ワード)"
       line "Z4 = #{src.word(1)}   ' バイト数"
-      note "プールの空きスロットを取る。返さないので使い切ったら止まる"
-      if_("#{state(layout.array_sp_addr)} >= #{layout.max_arrays}") { vm_error(error_code) }
+      alloc_check(error_code)
       if_("Z4 > #{layout.max_string_bytes}") do
         note "1 スロットに収まらない (ホストでも見ているが念のため)"
         vm_error(error_code)
       end
       note "スロットの見出しはバイト数"
-      line "Z5 = #{state(layout.array_sp_addr)} * #{layout.array_slot_words} + " \
-           "#{block_offset(layout.array_pool_base)}"
+      alloc_header_into(5)
       line "#{word_at(5, MemoryLayout::ARRAY_LENGTH)} = Z4"
       note "ワード単位で写す。並びが同じなので詰め替えは要らない"
       note "奇数バイトのときは最後のワードの下位バイトが 0 になる"
@@ -1200,9 +1719,7 @@ module FaRuby
         line "NEXT"
       end
       dest = reg_slot(name)
-      line "#{dest.value} = #{state(layout.array_sp_addr)}   ' スロット番号"
-      line "#{dest.tag} = #{TT_STRING}"
-      line "#{state(layout.array_sp_addr)} = #{state(layout.array_sp_addr)} + 1"
+      alloc_commit(dest, TT_STRING)
     end
 
     # --- 文字列の中身を比べる ---
@@ -1281,7 +1798,7 @@ module FaRuby
         line "IF #{state(layout.str_encoding_addr)} = #{ENCODING_UTF8} THEN"
         indent
         note "継続バイト (10xxxxxx) は文字の途中"
-        if_("Z7 >= 128") { if_("Z7 < 192") { line "#{str_flag} = 0" } }
+        if_("(Z7 >= 128) AND (Z7 < 192)") { line "#{str_flag} = 0" }
         dedent
         line "ELSE IF #{state(layout.str_encoding_addr)} = #{ENCODING_SJIS} THEN"
         indent
@@ -1291,8 +1808,8 @@ module FaRuby
           line "#{str_skip} = 0"
         end
         note "先導バイト (0x81-0x9F, 0xE0-0xEF) なら次のバイトは後続"
-        if_("Z7 >= 129") { if_("Z7 <= 159") { line "#{str_skip} = 1" } }
-        if_("Z7 >= 224") { if_("Z7 <= 239") { line "#{str_skip} = 1" } }
+        if_(in_range("Z7", 129, 159)) { line "#{str_skip} = 1" }
+        if_(in_range("Z7", 224, 239)) { line "#{str_skip} = 1" }
         end_block
         dedent
         line "END IF"
@@ -1445,8 +1962,7 @@ module FaRuby
 
     # R[a] = R[a] + R[a+1] を新しいスロットに作る (文字列の +)
     def add_strings(dest, rhs, heap_code)
-      note "プールの空きスロットを取る。返さないので使い切ったら止まる"
-      if_("#{state(layout.array_sp_addr)} >= #{layout.max_arrays}") { vm_error(heap_code) }
+      alloc_check(heap_code)
       string_header_into(4, dest.value)
       line "#{scratch32} = #{word_at(4, MemoryLayout::ARRAY_LENGTH)}"
       string_header_into(5, rhs.value)
@@ -1456,8 +1972,7 @@ module FaRuby
       if_("Z6 > #{layout.max_string_bytes}") { vm_error(heap_code) }
 
       note "新しいスロットへ左側をワード単位で写す。並びが同じなのでそのまま"
-      line "Z3 = #{state(layout.array_sp_addr)} * #{layout.array_slot_words} + " \
-           "#{block_offset(layout.array_pool_base)}"
+      alloc_header_into(3)
       line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = #{scratch32}"
       line "#{str_limit} = #{scratch32} + 1"
       line "#{str_limit} = #{str_limit} / 2"
@@ -1476,9 +1991,7 @@ module FaRuby
       line "Z4 = Z5"
       append_string_bytes
 
-      line "#{dest.value} = #{state(layout.array_sp_addr)}   ' スロット番号"
-      line "#{dest.tag} = #{TT_STRING}"
-      line "#{state(layout.array_sp_addr)} = #{state(layout.array_sp_addr)} + 1"
+      alloc_commit(dest, TT_STRING)
     end
 
     # 配列をデバイスへ写す
@@ -1521,9 +2034,7 @@ module FaRuby
         line "Z3 = #{str_index} * #{SLOT_WORDS} + Z4 + #{MemoryLayout::ARRAY_HEADER_WORDS}"
         element = slot_on(3)
         line "#{str_count} = 0"
-        if_("#{element.tag} >= #{TT_INTEGER}") do
-          if_("#{element.tag} <= #{TT_FLOAT}") { line "#{str_count} = 1" }
-        end
+        if_(in_range(element.tag, TT_INTEGER, TT_FLOAT)) { line "#{str_count} = 1" }
         if_else_block("#{str_count} = 0") { line "#{str_flag} = 1" }
         line "Z6 = #{str_index} * #{str_limit} + #{str_temp}"
         prepare_write_scratches(element)
@@ -1553,21 +2064,28 @@ module FaRuby
 
     # 定数への代入 (OP_SETCONST)
     #
-    # faRuby の設定 (FARUBY_ で始まる名前) だけを VM 状態へ書きます。
-    # それ以外の定数は利用者のものなので放っておきます。読む手段
-    # (OP_GETCONST) が無いため、使おうとすれば未知のオペコードで止まります。
+    # 行き先は 2 つです。faRuby の設定 (`FARUBY_` で始まる名前) は VM 状態へ、
+    # 利用者の定数は汎用グローバルのスロットへ書きます。
+    #
+    # **再代入も通します。** Ruby は警告しますが、ここで見分けるには「もう
+    # 書いたか」を覚える場所が要り、定数 1 つにつき 1 ワード増えます。
+    # 警告を出せないので、止めるか通すかのどちらかで、通す方を採りました。
+    # 読みと同じ理由で `global_reg_slot` を使います (Z1 は種別)
     def set_constant(name, sym_name)
-      line "Z3 = #{operand(sym_name)} * #{DEVICE_TABLE_STRIDE} + #{symbols_offset}"
-      line "Z4 = Z3 + #{DEVICE_TABLE_KIND_OFFSET}"
-      line "Z5 = #{fixed_at(4, 0)}   ' シンボル種別"
-      if_("Z5 = #{SYMBOL_KIND_SETTING}") do
-        line "Z6 = #{fixed_at(3, 0)}   ' 設定番号"
-        src = reg_slot(name)
-        if_("Z6 = #{SETTING_STR_FILL}") do
+      device_table_lookup(sym_name)
+      src = global_reg_slot(name)
+      if_else_block("Z1 = #{SYMBOL_KIND_SETTING}") do
+        if_("Z5 = #{SETTING_STR_FILL}") do
           note "固定長でデバイスへ書いたときの余りを埋めるバイト"
           line "#{state(layout.str_fill_addr)} = #{src.value}"
         end
       end
+      if_("Z1 = #{SYMBOL_KIND_GLOBAL}") do
+        note "利用者の定数は値スロット。型タグごと写す"
+        line "Z3 = Z6"
+        copy_slot(from: src, to: slot_on(3))
+      end
+      end_block
     end
 
     # --- ハッシュ ---
@@ -1584,21 +2102,32 @@ module FaRuby
     # R[a] = { R[a] => R[a+1], .. } (OP_HASH)
     #
     # 鍵と値が交互に並んでいるので、1 組ごとに 2 レジスタ進みます。
+    # **鍵の配列と値の配列を別々に取ります。** 回収が返すスロットは連続しない
+    # ので、「ARRAY_SP と ARRAY_SP + 1」を前提にはできません。読む側は値
+    # スロットの +1 と +2 に番号を別々に持っているので、離れていても変わり
+    # ません (doc/gc.md)。
     def new_hash(name, count_name, error_code)
-      note "ハッシュは配列 2 本。空きスロットが 2 つ要る"
-      line "Z2 = #{state(layout.array_sp_addr)} + 1"
-      if_("Z2 >= #{layout.max_arrays}") { vm_error(error_code) }
+      note "ハッシュは配列 2 本。**別々に取る。** 回収が返すスロットは連続しない"
+      alloc_check(error_code)
       if_("#{operand(count_name)} > #{layout.max_array_len}") do
         note "1 スロットの容量を超える組の数"
         vm_error(error_code)
       end
 
-      note "鍵の配列と値の配列の見出し"
-      line "Z2 = #{state(layout.array_sp_addr)} * #{layout.array_slot_words} + " \
-           "#{block_offset(layout.array_pool_base)}"
-      line "Z3 = Z2 + #{layout.array_slot_words}"
-      line "#{word_at(2, MemoryLayout::ARRAY_LENGTH)} = #{operand(count_name)}"
-      line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = #{operand(count_name)}"
+      note "鍵の配列の見出し。**要素数は 0 にしておく。**"
+      note "まだ中身を写していないので、回収に要素を見せない"
+      alloc_header_into(2)
+      line "#{word_at(2, MemoryLayout::ARRAY_LENGTH)} = 0"
+      note "**レジスタへ書くまで守る。** 2 本目の確保が回収を起こしたとき、"
+      note "1 本目はまだどのレジスタからも届かない"
+      line "#{gc_pinned} = #{gc_found} + 1"
+      alloc_bump
+
+      note "値の配列の見出し。ここでも回収が走り得る"
+      alloc_check(error_code)
+      alloc_header_into(3)
+      line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = 0"
+      alloc_bump
 
       note "組を写す。組の数 0 (空ハッシュ) では引き算もしない"
       if_("#{operand(count_name)} > 0") do
@@ -1615,12 +2144,17 @@ module FaRuby
         line "NEXT"
       end
 
+      note "写し終えたので要素数を入れる"
+      line "#{word_at(2, MemoryLayout::ARRAY_LENGTH)} = #{operand(count_name)}"
+      line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = #{operand(count_name)}"
+
       dest = reg_slot(name)
-      line "#{dest.word(0)} = #{state(layout.array_sp_addr)}   ' 鍵の配列"
-      line "Z2 = #{state(layout.array_sp_addr)} + 1"
-      line "#{dest.word(1)} = Z2   ' 値の配列"
+      note "鍵の配列の番号は守っていたところから戻す (スロット + 1)"
+      line "#{dest.word(0)} = #{gc_pinned} - 1   ' 鍵の配列"
+      line "#{dest.word(1)} = #{gc_found}   ' 値の配列"
       line "#{dest.tag} = #{TT_HASH}"
-      line "#{state(layout.array_sp_addr)} = Z2 + 1"
+      note "レジスタから届くようになったので守りを解く"
+      line "#{gc_pinned} = 0"
     end
 
     # Z に載っている値スロットどうしを写す
@@ -1891,9 +2425,15 @@ module FaRuby
         vm_finish
       end
       line "Z3 = #{top_frame_expr}"
+      note "**new は戻り値を写さない。** R[0] に残っているのは確保した"
+      note "オブジェクトで、それがそのまま Counter.new の値になる"
+      if_else_block("#{word_at(3, MemoryLayout::FRAME_KIND)} = " \
+                    "#{MemoryLayout::FRAME_KIND_NEW}") do
+        pop_frame
+      end
       if_else_block("#{word_at(3, MemoryLayout::FRAME_KIND)} >= " \
                     "#{MemoryLayout::FRAME_KIND_ITERATE}") do
-        advance_iteration
+        advance_iteration(name)
       end
       note "R[a] を R[0] へ写す。R[0] は呼んだ側の R[a] と同じ場所なので"
       note "これで戻り値が呼び出し元から見える位置に入る"
@@ -1904,15 +2444,27 @@ module FaRuby
       pop_frame
       end_block
       end_block
+      end_block
     end
 
     # 反復のフレーム。次の回があれば入り直し、無ければ抜ける
-    def advance_iteration
+    #
+    # **any? / all? / none? はここでブロックの値を見ます。** ほかの反復は
+    # ブロックの値を捨てますが、述語は毎回それが答えになりうるためです。
+    def advance_iteration(name)
+      array_fill_element(name)
+      predicate_decision(name)
       line "#{scratch32} = #{long_at(3, MemoryLayout::FRAME_INDEX)} + 1"
       if_("#{frame_kind} = #{MemoryLayout::FRAME_KIND_LOOP}") do
         note "loop は上限が無い。**break でしか終わらない。**"
         note "上限に合わせて必ず次の回へ入れる (添字は数えないので 0 のまま)"
         line "#{scratch32} = #{long_at(3, MemoryLayout::FRAME_LIMIT, secondary: true)}"
+      end
+      if predicates?
+        if_("#{state(layout.pred_stop_addr)} <> 0") do
+          note "述語が答えを出した。残りは見ずに終わらせる"
+          line "#{scratch32} = #{long_at(3, MemoryLayout::FRAME_LIMIT, secondary: true)} + 1"
+        end
       end
       if_else_block("#{scratch32} <= #{long_at(3, MemoryLayout::FRAME_LIMIT, secondary: true)}") do
         note "次の回。PC を 0 に戻し、ブロックの引数を更新するだけ"
@@ -1922,8 +2474,86 @@ module FaRuby
         line "#{pc} = 0"
       end
       note "反復の終わり。R[0] にはレシーバが残っており、それが呼び出しの値になる"
+      note "**述語だけは R[0] を答えに書き換えます。** 打ち切ったときは"
+      note "predicate_decision が書いてあるので、尽きたときだけここで書く"
+      if predicates?
+        if_("#{state(layout.pred_stop_addr)} = 0") { predicate_exhausted }
+      end
       pop_frame
       end_block
+    end
+
+    # ブロックの値をその回の要素へ書く (Array.new(n) { |i| })
+    #
+    # **添字は増やす前のものです。** いま終わった回の位置に書きます。
+    # 配列は R[0] (= 呼んだ側の R[a]) にあり、反復の間ずっとそこにいます。
+    def array_fill_element(name)
+      if_("#{frame_kind} = #{MemoryLayout::FRAME_KIND_ARRAY_FILL}") do
+        value = devices.reg_slot([:fill_value, name], operand(name), z: Z_PRIMARY)
+        line "Z4 = 0 + #{reg_offset}   ' 窓をずらした後の R[0] が配列"
+        line "Z2 = #{long_at(4, SLOT_VALUE_OFFSET, secondary: true)} * " \
+             "#{layout.array_slot_words} + #{block_offset(layout.array_pool_base)}"
+        line "Z2 = #{long_at(3, MemoryLayout::FRAME_INDEX)} * #{SLOT_WORDS} + Z2 + " \
+             "#{MemoryLayout::ARRAY_HEADER_WORDS}"
+        copy_slot(from: value, to: slot_on(2))
+      end
+    end
+
+    # ブロックの値を見て、打ち切るかどうかを決める (any? / all? / none?)
+    #
+    # **旗は 1 つの命令の中でしか生きません。** ここで書いて
+    # advance_iteration がその場で読みます。
+    #
+    # 打ち切るときに R[0] (レシーバの位置) を答えで潰します。**もう要素を
+    # 取り出さないので潰してよい**のが、ここで場所を増やさずに済む理由です。
+    def predicate_decision(name)
+      return unless predicates?
+
+      line "#{state(layout.pred_stop_addr)} = 0"
+      if_("#{frame_kind} >= #{MemoryLayout::FRAME_KIND_ANY}") do
+        note "**鍵と Z の両方を分けます。** 鍵が同じだと「別の枝でアドレスを"
+        note "載せた」で生成器が止まり (ふつうの return も同じ場所を使う)、"
+        note "**Z が同じだと黙って後の方だけが残ります。** 既定は [:reg, :a]"
+        note "以外すべて Z2 なので、ここは Z1 を名指しします。Z1 はこの時点で"
+        note "命令の取り出しを終えていて空いています (Z3 はフレーム)"
+        value = devices.reg_slot([:pred_value, name], operand(name), z: Z_PRIMARY)
+        result = devices.reg_slot([:pred_result, name], "0", z: Z_SECONDARY)
+        MemoryLayout::PREDICATE_RULES.each do |kind, (stop_on_true, stopped)|
+          if_("#{frame_kind} = #{kind}") do
+            note "#{MemoryLayout::FRAME_KIND_NAMES.fetch(kind)}: " \
+                 "ブロックの値が#{stop_on_true ? '真' : '偽'}なら打ち切って " \
+                 "#{stopped} を返す"
+            comparison = stop_on_true ? "> #{TT_FALSE}" : "<= #{TT_FALSE}"
+            if_("#{value.tag} #{comparison}") do
+              assign_bool(result, stopped)
+              line "#{state(layout.pred_stop_addr)} = 1"
+            end
+          end
+        end
+      end
+    end
+
+    # 最後まで打ち切られなかったときの答え。**止まったときの逆**
+    def predicate_exhausted
+      return unless predicates?
+
+      if_("#{frame_kind} >= #{MemoryLayout::FRAME_KIND_ANY}") do
+        result = devices.reg_slot([:pred_done], "0", z: Z_SECONDARY)
+        MemoryLayout::PREDICATE_RULES.each do |kind, (_stop_on_true, stopped)|
+          if_("#{frame_kind} = #{kind}") do
+            note "#{MemoryLayout::FRAME_KIND_NAMES.fetch(kind)}: " \
+                 "尽きたら #{!stopped}"
+            assign_bool(result, !stopped)
+          end
+        end
+      end
+    end
+
+    # 添字をブロックの引数へ (times / upto / Array.new)
+    def pass_index_to_block(argument)
+      line "#{argument.value} = #{scratch32}"
+      line "#{argument.tag} = #{TT_INTEGER}"
+      line "#{state(layout.call_argc_addr)} = 1"
     end
 
     # ブロックに渡す値と引数の数を書く
@@ -1948,10 +2578,28 @@ module FaRuby
       note "Ruby の loop { |i| } も i は nil で、ここでは未代入のまま"
       line "#{state(layout.call_argc_addr)} = 0"
       dedent
-      chain_head(false, "#{frame_kind} = #{MemoryLayout::FRAME_KIND_HASH_EACH}")
+      chain_head(false, "#{frame_kind} = #{MemoryLayout::FRAME_KIND_ITERATE}")
       indent
-      note "h.each は鍵と値を渡す。レシーバのハッシュは R[0] に残っている"
-      line "Z4 = 0 + #{reg_offset}"
+      note "times / upto は添字を渡す"
+      pass_index_to_block(argument)
+      dedent
+      chain_head(false, "#{frame_kind} = #{MemoryLayout::FRAME_KIND_ARRAY_FILL}")
+      indent
+      note "**Array.new も添字です。** R[0] が配列なので、下のコレクションの"
+      note "枝に落ちると要素を渡してしまいます。種別で見分けます"
+      note "**旗を立てて 1 つの枝にまとめられません。** Z6 には移り先の irep が"
+      note "載っていて、空いている Z が無いためです (3 行なので分けた方が安い)"
+      pass_index_to_block(argument)
+      dedent
+      line "ELSE"
+      indent
+      note "**残りはコレクションの反復です** (each / any? / all? / none?)。"
+      note "渡す値は種別ではなく **R[0] (レシーバ) の型タグ**で決まります。"
+      note "述語は配列とハッシュで種別を分けていないためです"
+      line "Z4 = 0 + #{reg_offset}   ' 窓をずらした後の R[0] がレシーバ"
+      chain_head(true, "#{slot_on(4).tag} = #{TT_HASH}")
+      indent
+      note "ハッシュは鍵と値を渡す"
       receiver = slot_on(4)
       pool_element_into_z(receiver.word(0))
       line "#{argument.value} = #{element.value}"
@@ -1962,10 +2610,9 @@ module FaRuby
       line "#{argument.tag} = #{element.tag}"
       line "#{state(layout.call_argc_addr)} = 2"
       dedent
-      chain_head(false, "#{frame_kind} = #{MemoryLayout::FRAME_KIND_EACH}")
+      line "ELSE"
       indent
-      note "a.each はその位置の要素を渡す。レシーバの配列は R[0] に残っている"
-      line "Z4 = 0 + #{reg_offset}"
+      note "配列はその位置の要素を渡す"
       note "**スロット番号は 2 つ目のスクラッチへ。** 1 つ目には反復の添字が"
       note "載っていて、これから要素の位置を出すのに使う"
       pool_element_into_z(long_at(4, SLOT_VALUE_OFFSET, secondary: true))
@@ -1973,12 +2620,7 @@ module FaRuby
       line "#{argument.tag} = #{element.tag}"
       line "#{state(layout.call_argc_addr)} = 1"
       dedent
-      line "ELSE"
-      indent
-      note "times / upto は添字を渡す"
-      line "#{argument.value} = #{scratch32}"
-      line "#{argument.tag} = #{TT_INTEGER}"
-      line "#{state(layout.call_argc_addr)} = 1"
+      line "END IF"
       dedent
       line "END IF"
     end
@@ -2040,17 +2682,20 @@ module FaRuby
     # の側です。VM は再帰できないため、反復フレームに「今何回目か」と「上限」を
     # 持たせ、ブロックの OP_RETURN で次の回に入り直します。
     def send_block_method(name, sym_name, argc_name, unknown_code, type_code,
-                          block_code, depth_code)
+                          block_code, depth_code, heap_code)
       method_table_lookup(sym_name)
       if_("Z4 <> #{SYMBOL_KIND_METHOD}") { vm_error(unknown_code) }
       note "ブロックを取るメソッドはレシーバの型で並んでいるため連続していない"
       line "Z6 = 0"
-      BLOCK_METHODS.each { |code| if_("Z5 = #{code}") { line "Z6 = 1" } }
+      block_methods.each { |code| if_("Z5 = #{code}") { line "Z6 = 1" } }
       if_("Z6 = 0") do
         note "ブロックを取らないメソッドにブロックを渡した"
         vm_error(unknown_code)
       end
-      if_("#{operand(argc_name)} <> Z8") { vm_error(unknown_code) }
+      note "**new だけ引数の数を突き合わせません** (ブロック無しと同じ理由)"
+      if_("Z5 <> #{METHOD_NEW}") do
+        if_("#{operand(argc_name)} <> Z8") { vm_error(unknown_code) }
+      end
 
       recv = reg_slot(name)
       check_receiver_type(recv, type_code)
@@ -2060,15 +2705,25 @@ module FaRuby
                                    "#{operand(name)} + #{operand(argc_name)} + 1", z: Z_VALUE)
       if_("#{block.tag} <> #{TT_PROC}") { vm_error(block_code) }
 
-      iteration_range(name, recv, type_code)
-      if_("#{scratch32} <= #{scratch32_b}") do
+      iteration_range(name, recv, type_code, heap_code)
+      if_else_block("#{scratch32} <= #{scratch32_b}") do
         enter_iteration(name, argc_name, depth_code)
       end
-      note "1 回も回らないときはレシーバがそのまま呼び出しの値になる"
+      note "1 回も回らないとき。each / times / upto はレシーバがそのまま値になる"
+      note "**述語だけは答えを書きます。** 空の any? は false、all? と none? は"
+      note "true で、1 回も回らないのでフレームを積まずにここで決まります"
+      each_predicate_kind do |code, kind|
+        stopped = MemoryLayout::PREDICATE_RULES.fetch(kind)[1]
+        if_("Z5 = #{code}") do
+          note "#{MemoryLayout::FRAME_KIND_NAMES.fetch(kind)}: 空なら #{!stopped}"
+          assign_bool(recv, !stopped)
+        end
+      end
+      end_block
     end
 
     # 反復の範囲を scratch32 (現在値) と scratch32_b (上限) に置く
-    def iteration_range(name, recv, type_code)
+    def iteration_range(name, recv, type_code, heap_code)
       line "IF Z5 = #{METHOD_LOOP} THEN"
       indent
       note "loop は上限が無い。どちらも 0 にしておき、比較は種別で飛ばす"
@@ -2081,49 +2736,125 @@ module FaRuby
       line "#{scratch32} = 0"
       line "#{scratch32_b} = #{recv.value} - 1"
       dedent
-      line "ELSE IF Z5 = #{METHOD_EACH} THEN"
+      line "ELSE IF Z5 = #{METHOD_NEW} THEN"
       indent
-      note "a.each / h.each は 0 から要素数-1 まで"
-      note "ハッシュは組の数。どちらも Z5 (メソッド番号) を壊さない方で読む"
-      if_else_block("#{recv.tag} = #{TT_HASH}") { hash_keys_into_z(recv) }
-      array_slot_into_z(recv)
-      end_block
-      line "#{scratch32} = 0"
-      line "#{scratch32_b} = #{scratch32_b} - 1"
+      array_fill_range(name, recv, type_code, heap_code)
       dedent
-      line "ELSE"
+      line "ELSE IF Z5 = #{METHOD_UPTO} THEN"
       indent
       note "a.upto(b) は a から b まで"
       limit = reg_next_slot(name)
       if_("#{limit.tag} <> #{TT_INTEGER}") { vm_error(type_code) }
       line "#{scratch32} = #{recv.value}"
       line "#{scratch32_b} = #{limit.value}"
+      dedent
+      line "ELSE"
+      indent
+      note "**残りはコレクションの反復です** (each / any? / all? / none?)。"
+      note "0 から要素数-1 まで回り、数え方はどれも同じ"
+      note "ハッシュは組の数。どちらも Z5 (メソッド番号) を壊さない方で読む"
+      if_else_block("#{recv.tag} = #{TT_HASH}") { hash_keys_into_z(recv) }
+      array_slot_into_z(recv)
+      end_block
+      line "#{scratch32} = 0"
+      line "#{scratch32_b} = #{scratch32_b} - 1"
       end_block
     end
 
+    # Array.new(n) { |i| } の準備。**先に配列を確保して R[a] に置きます**
+    #
+    # R[0] (= 呼んだ側の R[a]) が反復の間ずっと配列を指すので、書き込む先を
+    # 毎回そこから引けます。尽きればそれがそのまま呼び出しの値になります。
+    #
+    # **Array 以外は型のエラーにします。** `Counter.new { }` もここで落ちます
+    # (利用者のクラスにブロックを渡す形は未対応)。
+    def array_fill_range(name, recv, type_code, heap_code)
+      if_("#{recv.tag} <> #{TT_BUILTIN_CLASS}") { vm_error(type_code) }
+      if_("#{recv.word(0)} <> #{BUILTIN_CLASS_ARRAY}") { vm_error(type_code) }
+      note "**鍵は upto と分けます。** 同じ鍵だと「別の枝でアドレスを載せた」"
+      note "で生成器が止まります (どちらも R[a+1] を見る別の枝)"
+      size = devices.reg_slot([:new_size, name], "#{operand(name)} + 1",
+                              z: Z_SECONDARY)
+      if_("#{size.tag} <> #{TT_INTEGER}") { vm_error(type_code) }
+      if_("#{size.value} < 0") { vm_error(type_code) }
+      if_("#{size.value} > #{layout.max_array_len}") do
+        note "1 スロットに収まらない大きさ"
+        vm_error(heap_code)
+      end
+      note "**要素数は Z8 に置きます。** Z5 はメソッド番号で、"
+      note "この後の enter_iteration が種別を決めるのに読みます"
+      line "Z8 = #{size.value}   ' 要素数"
+      alloc_check(heap_code)
+      alloc_header_into(4)
+      line "#{word_at(4, MemoryLayout::ARRAY_LENGTH)} = Z8"
+      note "**先に nil で埋めます。** ブロックが途中で break しても、"
+      note "書いていない要素を値スロットとして読まれないようにするため"
+      if_("Z8 > 0") do
+        line "Z6 = Z8 - 1"
+        line "FOR Z7 = 0 TO Z6"
+        indent
+        line "Z1 = Z7 * #{SLOT_WORDS} + Z4 + #{MemoryLayout::ARRAY_HEADER_WORDS}"
+        element = slot_on(1)
+        line "#{element.value} = 0"
+        line "#{element.tag} = #{TT_NIL}"
+        dedent
+        line "NEXT"
+      end
+      note "**R[a] を配列で潰します。** これが呼び出しの値になり、"
+      note "反復の間は R[0] として書き込む先を引くのにも使います"
+      dest = devices.reg_slot([:new_dest, name], operand(name), z: Z_VALUE)
+      alloc_commit(dest, TT_ARRAY)
+      note "0 から 要素数-1 まで。0 個なら 1 回も回らない"
+      line "#{scratch32} = 0"
+      line "#{scratch32_b} = Z8 - 1"
+    end
+
     # 反復フレームを積み、ブロックの本体へ移る
-    def enter_iteration(name, argc_name, depth_code)
+    def enter_iteration(name, argc_name, depth_code, identity: false)
       push_frame(depth_code, "#{operand(name)} * #{SLOT_WORDS}",
                  outer: MemoryLayout::FRAME_NONE,
                  kind: MemoryLayout::FRAME_KIND_ITERATE)
-      if_("Z5 = #{METHOD_EACH}") do
-        note "each はブロックに添字ではなく要素を渡す"
-        note "ハッシュは鍵と値の 2 つを渡すので種別を分ける"
-        line "Z4 = 0 + #{reg_offset}   ' 窓をずらした後の R[0] がレシーバ"
-        if_else_block("#{slot_on(4).tag} = #{TT_HASH}") do
-          line "#{frame_kind} = #{MemoryLayout::FRAME_KIND_HASH_EACH}"
+      # **恒等ブロックの道では述語しか来ません。** Z5 は 29-31 のどれかなので、
+      # each / loop / new の判定は 1 度も真になりません (18 行ぶん)
+      unless identity
+        if_("Z5 = #{METHOD_EACH}") do
+          note "each はブロックに添字ではなく要素を渡す"
+          note "ハッシュは鍵と値の 2 つを渡すので種別を分ける"
+          line "Z4 = 0 + #{reg_offset}   ' 窓をずらした後の R[0] がレシーバ"
+          if_else_block("#{slot_on(4).tag} = #{TT_HASH}") do
+            line "#{frame_kind} = #{MemoryLayout::FRAME_KIND_HASH_EACH}"
+          end
+          line "#{frame_kind} = #{MemoryLayout::FRAME_KIND_EACH}"
+          end_block
         end
-        line "#{frame_kind} = #{MemoryLayout::FRAME_KIND_EACH}"
-        end_block
+        if_("Z5 = #{METHOD_LOOP}") do
+          note "loop は上限が無く、ブロックに渡す値も無い"
+          line "#{frame_kind} = #{MemoryLayout::FRAME_KIND_LOOP}"
+        end
       end
-      if_("Z5 = #{METHOD_LOOP}") do
-        note "loop は上限が無く、ブロックに渡す値も無い"
-        line "#{frame_kind} = #{MemoryLayout::FRAME_KIND_LOOP}"
+      note "**述語は渡す値を種別で分けません。** R[0] の型タグで決まるので、"
+      note "種別が持つのは「ブロックの値をどう使うか」だけです"
+      each_predicate_kind do |code, kind|
+        if_("Z5 = #{code}") { line "#{frame_kind} = #{kind}" }
       end
-      note "窓をずらした後、ブロックは R[引数の数 + 1] にある"
-      line "Z2 = (#{operand(argc_name)} + 1) * #{SLOT_WORDS} + #{reg_offset}"
-      line "Z6 = #{word_at(2, SLOT_VALUE_OFFSET)}       ' 本体の irep"
-      line "Z7 = #{word_at(2, SLOT_VALUE_OFFSET + 1)}   ' 定義元のフレーム"
+      unless identity
+        if_("Z5 = #{METHOD_NEW}") do
+          note "Array.new はブロックの値を要素へ書く。渡すのは添字"
+          line "#{frame_kind} = #{MemoryLayout::FRAME_KIND_ARRAY_FILL}"
+        end
+      end
+      if identity
+        note "**恒等ブロックは最後の irep です。** 中身は `OP_RETURN R[1]` の"
+        note "2 バイトだけで、ホストがブロック無しの述語を見つけたときだけ"
+        note "足します (irep を 1 枠使うので、使わないプログラムでは出ません)"
+        line "Z6 = #{state(layout.num_ireps_addr)} - 1   ' 本体の irep"
+        line "Z7 = #{MemoryLayout::FRAME_NONE}   ' 定義元は無い"
+      else
+        note "窓をずらした後、ブロックは R[引数の数 + 1] にある"
+        line "Z2 = (#{operand(argc_name)} + 1) * #{SLOT_WORDS} + #{reg_offset}"
+        line "Z6 = #{word_at(2, SLOT_VALUE_OFFSET)}       ' 本体の irep"
+        line "Z7 = #{word_at(2, SLOT_VALUE_OFFSET + 1)}   ' 定義元のフレーム"
+      end
       note "反復の状態と定義元をフレームに書く (Z3 は push_frame が指したまま)"
       line "#{word_at(3, MemoryLayout::FRAME_OUTER)} = Z7"
       write_long_at(3, MemoryLayout::FRAME_INDEX, scratch_source)
@@ -2177,21 +2908,34 @@ module FaRuby
       line "Z3 = Z3 + 1"
       line "Z6 = #{fixed_at(3)}   ' ユーザー定義メソッドID"
 
+      # **レシーバのアドレスは枝に入る前に載せます。** どちらの枝も読みます —
+      # 組み込みは型の検査と計算に、ユーザー定義はクラスの行を引くために。
+      # 組み込みの枝の中で載せていたので、ユーザー定義ではその行を通らず、
+      # Z に残っていたバイトコードのアドレスをタグとして読んでいました
+      # (クラスでもオブジェクトでもないと見えるので 0 行目 = main に落ちる)。
+      reg_slot(name)
+
       if_else_block("Z5 <> #{METHOD_NONE}") do
         note "組み込みメソッド。フレームを積まずその場で計算する"
-        builtin_dispatch(name, argc_name, unknown_code, type_code, zero_code, heap_code)
+        builtin_dispatch(name, argc_name, unknown_code, type_code, zero_code, heap_code,
+                         depth_code)
       end
       call_user_method(name, argc_name, unknown_code, depth_code)
       end_block
     end
 
     # Z5 (メソッド番号) と Z8 (引数の数) を読んだ後の共通部分
-    def builtin_dispatch(name, argc_name, unknown_code, type_code, zero_code, heap_code)
-      if_("#{operand(argc_name)} <> Z8") do
-        note "引数の数が定義と違う"
-        note "オペランドは位置引数とキーワード引数の数を4ビットずつ詰めたもの。"
-        note "普通の呼び出しでは引数の数と一致し、スプラットやキーワード付きは弾かれる"
-        vm_error(unknown_code)
+    def builtin_dispatch(name, argc_name, unknown_code, type_code, zero_code, heap_code,
+                         depth_code)
+      note "new だけは引数の数を突き合わせない。クラスごとに違うので"
+      note "initialize の OP_ENTER に任せる"
+      if_("Z5 <> #{METHOD_NEW}") do
+        if_("#{operand(argc_name)} <> Z8") do
+          note "引数の数が定義と違う"
+          note "オペランドは位置引数とキーワード引数の数を4ビットずつ詰めたもの。"
+          note "普通の呼び出しでは引数の数と一致し、スプラットやキーワード付きは弾かれる"
+          vm_error(unknown_code)
+        end
       end
 
       dest = reg_slot(name)
@@ -2200,12 +2944,13 @@ module FaRuby
       check_receiver_type(dest, type_code)
 
       first = true
-      BUILTIN_PLAIN_METHODS.each_key do |code|
-        chain_head(first, "Z5 = #{code}")
+      dispatch_branches.each do |codes, cond|
+        chain_head(first, cond)
         first = false
         indent
-        note METHOD_NAMES.fetch(code)
-        method_body(code, name, dest, rhs, type_code, zero_code, heap_code)
+        note codes.map { |code| METHOD_NAMES.fetch(code) }.join(" / ")
+        method_body(codes.first, name, dest, rhs, type_code, zero_code, heap_code,
+                    argc_name, depth_code, unknown_code)
         dedent
       end
       line "ELSE"
@@ -2214,6 +2959,30 @@ module FaRuby
       vm_error(unknown_code)
       dedent
       line "END IF"
+    end
+
+    # 組み込みメソッドの振り分けの枝。[[メソッド番号...], 条件] の並び
+    #
+    # **述語 3 つは 1 つの枝です。** 中身は `blockless_predicate` が Z5 を見て
+    # 答えを分ける同じコードなので、番号ごとに並べると**同じ 180 行が 3 つ**
+    # 並びます (まとめる前の vm_09_group5 はこれで 370 行ふくらんでいました)。
+    #
+    # **条件は `Z5 >= 29` の 1 つだけ**です。KV スクリプトに AND が無く範囲は
+    # 書けませんが、述語の番号は連続していて**しかも末尾**なので下限で足ります。
+    # その前提が崩れたらここで止めます (番号を増やすときに気付けるように)。
+    def dispatch_branches
+      codes = plain_methods.keys
+      predicates = codes & PREDICATE_METHODS
+      branches = (codes - PREDICATE_METHODS).map { |code| [[code], "Z5 = #{code}"] }
+      return branches if predicates.empty?
+
+      unless predicates == PREDICATE_METHODS && predicates.max == METHOD_NAMES.keys.max
+        raise ArgumentError,
+              "述語は番号の末尾に 3 つ揃っている前提です " \
+              "(#{predicates.inspect} / 最大 #{METHOD_NAMES.keys.max})"
+      end
+
+      branches << [predicates, "Z5 >= #{predicates.min}"]
     end
 
     # メソッド番号からレシーバに要求される型を検査する
@@ -2234,11 +3003,12 @@ module FaRuby
           first = false
           indent
           note "#{label} (タグ #{tag_min}#{tag_min == tag_max ? '' : "-#{tag_max}"})"
+          # **外れていたら 1 つの IF で弾きます。** 上と下を別々の IF で
+          # 見ていたので、区分ごとに 5 行ぶん余っていました (`OR` でつなげる)
           if tag_min == tag_max
             if_("#{recv.tag} <> #{tag_min}") { vm_error(type_code) }
           else
-            if_("#{recv.tag} < #{tag_min}") { vm_error(type_code) }
-            if_("#{recv.tag} > #{tag_max}") { vm_error(type_code) }
+            if_(out_of_range(recv.tag, tag_min, tag_max)) { vm_error(type_code) }
           end
           dedent
         end
@@ -2304,14 +3074,40 @@ module FaRuby
 
     # --- オペランドフェッチ (命令形式から生成) ---
 
+    # 命令形式に従ってオペランドを読む
+    #
+    # **b だけは `OP_EXT2` の旗を見ます。** 旗が立っていたら 2 バイト目も
+    # 読んで合成します (mruby は b が 255 を超えるとそう出します)。
+    #
+    # **読み終わったら旗を落とします。** `OP_EXT2` の枝は自分の取り込みの
+    # 後で旗を立てるので、ここで落としても消えません
     def fetch_operands(sizes)
       sizes.each_with_index do |bytes, i|
         target = operand(OPERAND_NAMES[i])
         case bytes
-        when 1 then fetch_byte(target)
+        when 1 then i == 1 ? fetch_byte_or_u16(target) : fetch_byte(target)
         when 2 then fetch_u16(target)
         else        fetch_u24(target)
         end
+      end
+      line "#{ext2} = 0"
+    end
+
+    def ext2 = state(layout.ext2_addr)
+
+    def set_ext2
+      note "次の命令の b は 2 バイト (mruby の OP_EXT2)"
+      line "#{ext2} = 1"
+    end
+
+    # 1 バイト読み、OP_EXT2 の旗が立っていたら 2 バイト目も読む
+    def fetch_byte_or_u16(target)
+      fetch_byte(target)
+      if_("#{ext2} <> 0") do
+        note "OP_EXT2: b は 2 バイト (上位が先)"
+        line "Z3 = #{target}"
+        read_bytecode_into("Z4")
+        line "#{target} = Z3 * 256 + Z4"
       end
     end
 
@@ -2352,12 +3148,9 @@ module FaRuby
       line "Z8 = #{ref.word(1)} / #{DEVICE_REF_ACCESS_SCALE}   ' アクセス幅"
       line "Z5 = #{ref.word(1)} - Z8 * #{DEVICE_REF_ACCESS_SCALE}   ' デバイス種別"
       note "アドレス = ベース + 添字。範囲外は黙って別の場所を読み書きしてしまうため弾く"
+      note "**上も下も同じエラーなので 1 つの条件で見ます** (`in_range`)"
       line "#{scratch32} = #{ref.word(0)} + #{index_value}"
-      if_else_block("#{scratch32} >= 0") do
-        if_else_block("#{scratch32} <= 65535") { line "Z6 = #{scratch32}" }
-        vm_error(error_code)
-        end_block
-      end
+      if_else_block(in_range(scratch32, 0, 65_535)) { line "Z6 = #{scratch32}" }
       vm_error(error_code)
       end_block
     end
@@ -2422,12 +3215,16 @@ module FaRuby
     #
     # 数値は #{TT_INTEGER} と #{TT_FLOAT} の 2 つだけです。「#{TT_INTEGER} 以上」で
     # 済ませていたころは、その後ろのタグ (シンボル・配列など) まで数値として
-    # 通っていました。KV スクリプトに AND が無いため入れ子の IF で判定します。
+    # 通っていました。
+    #
+    # **範囲は入れ子の IF で見ています。** 「KV スクリプトに AND が無いから」
+    # と書いてありましたが**間違いです** (2026-11-27 に利用者から訂正)。
+    # `IF (Z1 >= 4) AND (Z1 <= 5) THEN` は書けます — **括弧が要るだけ**で、
+    # `AND` の優先度が比較より高いためです。入れ子は書き換えていないだけで、
+    # まとめれば 1 か所 2 行短くなります (生成物に 50 か所)。
     def numeric_flag_into(z, tag)
       line "Z#{z} = 0"
-      if_("#{tag} >= #{TT_INTEGER}") do
-        if_("#{tag} <= #{TT_FLOAT}") { line "Z#{z} = 1" }
-      end
+      if_(in_range(tag, TT_INTEGER, TT_FLOAT)) { line "Z#{z} = 1" }
       "Z#{z} = 1"
     end
 
@@ -2481,6 +3278,162 @@ module FaRuby
 
     # --- 組み込みメソッドの本体 ---
 
+    # Class#new。オブジェクトを確保して initialize を呼ぶ
+    #
+    # **レシーバはクラスです** (`TT_CLASS`)。プールのスロットを 1 つ取り、
+    # 見出しにクラス番号を入れ、値スロットをインスタンス変数に使います。
+    #
+    # **`initialize` があれば呼びます。** 戻り値で上書きされないよう、
+    # 専用のフレーム種別 (`FRAME_KIND_NEW`) を積みます。
+    def new_object(name, rhs, argc_name, unknown_code, type_code, heap_code,
+                   depth_code)
+      dest = reg_slot(name)
+      note "**組み込みクラスは作るものが違う。** メソッド表の行も持たない"
+      if_else_block("#{dest.tag} = #{TT_BUILTIN_CLASS}") do
+        new_builtin(name, dest, rhs, argc_name, unknown_code, type_code, heap_code)
+      end
+      note "クラス番号を控える。R[a] はオブジェクトで上書きする"
+      line "Z8 = #{dest.word(0)}"
+      alloc_check(heap_code)
+      alloc_header_into(3)
+      line "#{word_at(3, MemoryLayout::OBJECT_CLASS)} = Z8   ' クラス番号"
+      note "インスタンス変数は未代入 (TT_EMPTY) から始める"
+      line "Z4 = Z3 + #{MemoryLayout::ARRAY_HEADER_WORDS}"
+      line "Z5 = Z4 + #{layout.max_array_len * SLOT_WORDS - 1}"
+      line "FOR Z6 = Z4 TO Z5"
+      indent
+      line "#{word_at(6)} = 0"
+      dedent
+      line "NEXT"
+      note "**値は スロット + 1。** 0 は main なのでスロット 0 と区別が付かない"
+      alloc_commit(dest, TT_OBJECT, offset: 1)
+
+      note "initialize があれば呼ぶ。名前の ID はホストが load で書いている"
+      if_("#{state(layout.init_method_id_addr)} <> 0") do
+    line "Z3 = Z8 * #{layout.max_methods} + #{state(layout.init_method_id_addr)} + " \
+         "#{layout.offset_of(layout.method_table_base)} + Z#{Z_INSTANCE}"
+    line "Z5 = #{word_at(3)}   ' initialize の irep"
+    if_("Z5 <> #{METHOD_UNDEFINED}") do
+      push_frame(depth_code, "#{operand(name)} * #{SLOT_WORDS}",
+                 outer: MemoryLayout::FRAME_NONE,
+                 kind: MemoryLayout::FRAME_KIND_NEW)
+      line "#{state(layout.call_argc_addr)} = #{operand(argc_name)}"
+      switch_to_irep("Z5", depth_code)
+      line "#{pc} = 0"
+    end
+  end
+  end_block
+end
+
+    # Array.new / Hash.new
+    #
+    # **引数の数はここで見ます。** `new` は表と突き合わせません
+    # (クラスごとに違うため) ので、組み込みは自分で数えます。
+    #
+    # **Z の割り当て**: Z1 = R[a] (レシーバ)、Z2 = R[a+1] (大きさ)、
+    # Z3 = R[a+2] (埋める値)、Z4 = 見出し、Z5 = 要素数、Z6-Z8 = 写す用。
+    # 回収は Z6 / Z7 を借りて返すので、Z5 は生き残ります。
+    def new_builtin(name, dest, rhs, argc_name, unknown_code, type_code, heap_code)
+      if_else_block("#{dest.word(0)} = #{BUILTIN_CLASS_HASH}") do
+        note "**Hash.new は引数を取れません。** 既定値 (Hash.new(0)) を"
+        note "覚える場所が無いためです (見出しの空きが 1 ワードしかない)"
+        if_("#{operand(argc_name)} <> 0") { vm_error(unknown_code) }
+        new_empty_hash(dest, heap_code)
+      end
+      new_filled_array(name, dest, rhs, argc_name, unknown_code, type_code,
+                       heap_code)
+      end_block
+    end
+
+    # Array.new / Array.new(n) / Array.new(n, v)
+    def new_filled_array(name, dest, rhs, argc_name, unknown_code, type_code,
+                         heap_code)
+      if_("#{operand(argc_name)} > 2") do
+        note "Array.new が取るのは 0-2 個"
+        vm_error(unknown_code)
+      end
+      note "**大きさは R[a+1] (枝の外で載せてある rhs)。** ここで載せ直すと"
+      note "「別の枝でアドレスを載せた」で生成器が止まります"
+      size = rhs
+      note "埋める値は R[a+2]。`[]` が使う鍵とは別にします (同じ理由)"
+      fill = devices.reg_slot([:new_fill, name], "#{operand(name)} + 2", z: Z_VALUE)
+      line "Z5 = 0   ' 要素数。引数なしは空配列"
+      if_("#{operand(argc_name)} > 0") do
+        if_("#{size.tag} <> #{TT_INTEGER}") { vm_error(type_code) }
+        if_("#{size.value} < 0") { vm_error(type_code) }
+        if_("#{size.value} > #{layout.max_array_len}") do
+          note "1 スロットに収まらない大きさ"
+          vm_error(heap_code)
+        end
+        line "Z5 = #{size.value}"
+      end
+      alloc_check(heap_code)
+      alloc_header_into(4)
+      line "#{word_at(4, MemoryLayout::ARRAY_LENGTH)} = Z5"
+      note "要素を埋める。引数が 2 つなら R[a+2]、1 つなら nil"
+      note "要素数 0 では 1 つも見ない (0 - 1 が 65535 になるのも避ける)"
+      if_("Z5 > 0") do
+        line "Z6 = Z5 - 1"
+        line "FOR Z7 = 0 TO Z6"
+        indent
+        line "Z8 = Z7 * #{SLOT_WORDS} + Z4 + #{MemoryLayout::ARRAY_HEADER_WORDS}"
+        element = slot_on(8)
+        if_else_block("#{operand(argc_name)} = 2") do
+          copy_slot(from: fill, to: element)
+        end
+        line "#{element.value} = 0"
+        line "#{element.tag} = #{TT_NIL}"
+        end_block
+        dedent
+        line "NEXT"
+      end
+      alloc_commit(dest, TT_ARRAY)
+    end
+
+    # Hash.new。**配列 2 本を組の数 0 で取ります** (`{}` と同じ形)
+    def new_empty_hash(dest, heap_code)
+      note "ハッシュは配列 2 本。**別々に取る。** 回収が返すスロットは連続しない"
+      alloc_check(heap_code)
+      alloc_header_into(2)
+      line "#{word_at(2, MemoryLayout::ARRAY_LENGTH)} = 0"
+      note "**レジスタへ書くまで守る。** 2 本目の確保が回収を起こしたとき、"
+      note "1 本目はまだどのレジスタからも届かない"
+      line "#{gc_pinned} = #{gc_found} + 1"
+      alloc_bump
+      alloc_check(heap_code)
+      alloc_header_into(3)
+      line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = 0"
+      alloc_bump
+      line "#{dest.word(0)} = #{gc_pinned} - 1   ' 鍵の配列"
+      line "#{dest.word(1)} = #{gc_found}   ' 値の配列"
+      line "#{dest.tag} = #{TT_HASH}"
+      note "レジスタから届くようになったので守りを解く"
+      line "#{gc_pinned} = 0"
+    end
+
+    # 探索の行をクラス番号から求めて Z<z> に置く
+#
+# **メソッド表は クラス × 名前**です。行はレシーバ (OP_DEF では定義先) の
+# クラスで決まり、クラスでもオブジェクトでもなければ main の 0 行目を
+# 見ます。`3.times` のブロックの中では R[0] がレシーバ (整数) になって
+# self が残らないため、`OP_SSEND` のレシーバが整数で届きます。
+# 1 本の表だったころと同じ行なので、いまのプログラムの動きは変わりません。
+    def class_row_into(z, name)
+      slot = reg_slot(name)
+      note "探索の行。レシーバのクラス (main は 0 行目)"
+      line "Z#{z} = 0"
+      if_("#{slot.tag} = #{TT_CLASS}") { line "Z#{z} = #{slot.word(0)}" }
+      if_("#{slot.tag} = #{TT_OBJECT}") do
+        note "オブジェクトは見出しのクラス番号。値は スロット + 1 (0 は main)"
+        if_("#{slot.word(0)} <> 0") do
+          line "Z#{z} = (#{slot.word(0)} - 1) * #{layout.array_slot_words} + " \
+               "#{block_offset(layout.array_pool_base)}"
+          line "Z#{z} = #{word_at(z, MemoryLayout::OBJECT_CLASS)}"
+        end
+      end
+      line "Z#{z} = Z#{z} * #{layout.max_methods}"
+    end
+
     # シンボル表からメソッド番号・引数の数・種別を読む
     #
     # Z5 = メソッド番号, Z8 = 引数の数, Z4 = 種別
@@ -2495,7 +3448,8 @@ module FaRuby
       line "Z4 = #{fixed_at(7)}   ' シンボル種別"
     end
 
-    def method_body(code, name, dest, rhs, type_code, zero_code, heap_code)
+    def method_body(code, name, dest, rhs, type_code, zero_code, heap_code,
+                    argc_name = nil, depth_code = nil, unknown_code = nil)
       case code
       when METHOD_NE    then eq_into(dest, rhs, negate: true)
       when METHOD_NOT   then not_into(dest)
@@ -2520,6 +3474,10 @@ module FaRuby
       when METHOD_KEYS   then hash_column_into(dest, Z_HASH_KEYS, heap_code)
       when METHOD_VALUES then hash_column_into(dest, Z_HASH_VALUES, heap_code)
       when METHOD_SLICE  then slice_into(dest, rhs, reg_third_slot(name), type_code, heap_code)
+      when METHOD_NEW    then new_object(name, rhs, argc_name, unknown_code,
+                                         type_code, heap_code, depth_code)
+      when *PREDICATE_METHODS
+        blockless_predicate(name, dest, argc_name, depth_code)
       else raise ArgumentError, "組み込みメソッドの本体がありません (#{code})"
       end
     end
@@ -2555,6 +3513,57 @@ module FaRuby
       end_block
       if_else_block("#{scratch32_b} = 0") { assign_bool(dest, true) }
       assign_bool(dest, false)
+      end_block
+    end
+
+    # ブロック無しの述語 (`a.any?` / `a.all?` / `a.none?`)
+    #
+    # **`a.all?` は `a.all? { |x| x }` と同じ意味です。** 中身をそのまま返す
+    # ブロックを渡したものとして回すので、**判定はブロック付きと同じ
+    # `predicate_decision` が受け持ちます** — ここで規則を書き直しません。
+    #
+    # **ハッシュは反復しません。** Ruby はブロック無しのとき `[鍵, 値]` の
+    # 配列を見るので、中身がどうであれ常に真です。組の数だけ真が並んで
+    # いるのと同じで、`any?` は空でないか、`all?` は常に真、`none?` は空か
+    # になります。**鍵をそのまま渡すと `{nil => 1}.all?` が偽になります。**
+    def blockless_predicate(name, dest, argc_name, depth_code)
+      if_else_block("#{dest.tag} = #{TT_HASH}") do
+        hash_keys_into_z(dest)
+        note "組は常に真。打ち切る値が真の側だけ、空かどうかで分かれる"
+        each_predicate_kind do |code, kind|
+          stop_on_true, stopped = MemoryLayout::PREDICATE_RULES.fetch(kind)
+          kind_name = MemoryLayout::FRAME_KIND_NAMES.fetch(kind)
+          if_("Z5 = #{code}") do
+            unless stop_on_true
+              note "#{kind_name}: 組は真なので打ち切らない。常に #{!stopped}"
+              next assign_bool(dest, !stopped)
+            end
+            note "#{kind_name}: 1 組でもあれば #{stopped}、空なら #{!stopped}"
+            if_else_block("#{scratch32_b} = 0") { assign_bool(dest, !stopped) }
+            assign_bool(dest, stopped)
+            end_block
+          end
+        end
+      end
+
+      note "配列は中身を 1 つずつ見ます。**恒等ブロックを渡したものとして**"
+      note "反復に入れるので、フレームも判定もブロック付きと同じ道です"
+      array_slot_into_z(dest)
+      note "0 から 要素数-1 まで (iteration_range のコレクションの枝と同じ)"
+      line "#{scratch32} = 0"
+      line "#{scratch32_b} = #{scratch32_b} - 1"
+      if_else_block("#{scratch32} <= #{scratch32_b}") do
+        enter_iteration(name, argc_name, depth_code, identity: true)
+      end
+      note "空の配列。1 回も回らないのでここで答えが決まる"
+      each_predicate_kind do |code, kind|
+        stopped = MemoryLayout::PREDICATE_RULES.fetch(kind)[1]
+        if_("Z5 = #{code}") do
+          note "#{MemoryLayout::FRAME_KIND_NAMES.fetch(kind)}: 空なら #{!stopped}"
+          assign_bool(dest, !stopped)
+        end
+      end
+      end_block
       end_block
     end
 
@@ -2602,12 +3611,10 @@ module FaRuby
     #
     # source_z は写す元の見出しが載っている Z (鍵か値のどちらか)。
     def hash_column_into(dest, source_z, heap_code)
-      note "プールの空きスロットを取る。返さないので使い切ったら止まる"
-      if_("#{state(layout.array_sp_addr)} >= #{layout.max_arrays}") { vm_error(heap_code) }
+      alloc_check(heap_code)
       hash_slots_into_z(dest)
       note "新しいスロットの見出し。組の数がそのまま要素数になる"
-      line "Z2 = #{state(layout.array_sp_addr)} * #{layout.array_slot_words} + " \
-           "#{block_offset(layout.array_pool_base)}"
+      alloc_header_into(2)
       line "#{word_at(2, MemoryLayout::ARRAY_LENGTH)} = #{scratch32_b}"
       note "写す。組の数 0 (空ハッシュ) では引き算もしない"
       if_("#{scratch32_b} > 0") do
@@ -2623,9 +3630,7 @@ module FaRuby
       end
       note "R[a] はハッシュから配列に変わる。値ワードを 32 ビットで書くので"
       note "上位に入っていた値の配列のスロット番号も消える"
-      line "#{dest.value} = #{state(layout.array_sp_addr)}   ' スロット番号"
-      line "#{dest.tag} = #{TT_ARRAY}"
-      line "#{state(layout.array_sp_addr)} = #{state(layout.array_sp_addr)} + 1"
+      alloc_commit(dest, TT_ARRAY)
     end
 
     # R[a] << R[a+1] / R[a].push(R[a+1])
@@ -2780,11 +3785,9 @@ module FaRuby
         note "1 スロットの容量を超える個数"
         vm_error(heap_code)
       end
-      note "プールの空きスロットを取る。返さないので使い切ったら止まる"
-      if_("#{state(layout.array_sp_addr)} >= #{layout.max_arrays}") { vm_error(heap_code) }
+      alloc_check(heap_code)
 
-      line "Z4 = #{state(layout.array_sp_addr)} * #{layout.array_slot_words} + " \
-           "#{block_offset(layout.array_pool_base)}"
+      alloc_header_into(4)
       line "#{word_at(4, MemoryLayout::ARRAY_LENGTH)} = #{scratch32_b}"
       if_("#{scratch32_b} > 0") do
         line "Z7 = #{scratch32_b}"
@@ -2798,9 +3801,7 @@ module FaRuby
         line "NEXT"
       end
       note "R[a] はデバイス参照から配列に変わる"
-      line "#{dest.value} = #{state(layout.array_sp_addr)}   ' スロット番号"
-      line "#{dest.tag} = #{TT_ARRAY}"
-      line "#{state(layout.array_sp_addr)} = #{state(layout.array_sp_addr)} + 1"
+      alloc_commit(dest, TT_ARRAY)
       end_block
     end
 
@@ -3147,11 +4148,17 @@ module FaRuby
     attr_reader :dialect
 
     def initialize(opcodes = OpcodeTable.all, layout: MemoryLayout.default,
-                   dialect: KvsDialect.new)
+                   dialect: KvsDialect.new, features: Features.all)
       @layout = layout
       @dialect = dialect
+      @features = features
+      # **機種の段階と設定の機能、両方で絞ります。** 段階は方言が持つ
+      # 「その機種に書いたところまで」、機能は設定で外したものです
       @opcodes = dialect.select_opcodes(opcodes)
+                        .select { |op| features.opcode?(OpcodeTable::MRUBY_OPCODES[op.code]&.first) }
     end
+
+    attr_reader :features
 
     # デコード対象のオペコードを保持するデバイス
     def opcode_var = query.opcode
@@ -3160,7 +4167,7 @@ module FaRuby
     def dispatch_var = query.state(layout.dispatch_addr)
 
     # 行を出さずにデバイス式だけを尋ねるための emitter
-    def query = @query ||= KvsEmitter.new(layout: layout, dialect: dialect)
+    def query = @query ||= KvsEmitter.new(layout: layout, dialect: dialect, features: features)
 
     # ラダーに置く順のファイル名 (番号付き)
     #
@@ -3248,7 +4255,7 @@ module FaRuby
 
     # リセットハンドラ (毎スキャン実行、RESET_REQ = 1 のインスタンスだけ動く)
     def build_init_source
-      e = KvsEmitter.new(layout: layout, dialect: dialect)
+      e = KvsEmitter.new(layout: layout, dialect: dialect, features: features)
       z = KvsEmitter::Z_PRIMARY
 
       e.note "======================================="
@@ -3383,7 +4390,7 @@ module FaRuby
 
     # [前口上] ラダーの外側 FOR の前に 1 回だけ動く
     def build_prologue_source
-      e = KvsEmitter.new(layout: layout, dialect: dialect)
+      e = KvsEmitter.new(layout: layout, dialect: dialect, features: features)
       emit_header(e)
       e.blank
       e.save_z_registers
@@ -3406,7 +4413,7 @@ module FaRuby
     # **インスタンスは 1 つです。** VM 状態を型付きラベルで指すので、
     # 先頭をずらして使い回すことができません (tools/devices.rb)。
     def build_body_source
-      e = KvsEmitter.new(layout: layout, dialect: dialect)
+      e = KvsEmitter.new(layout: layout, dialect: dialect, features: features)
       emit_header(e)
       e.blank
       e.save_z_registers
@@ -3437,7 +4444,7 @@ module FaRuby
 
     # [頭出し] 外側 FOR の中、内側 FOR の前
     def build_instance_source
-      e = KvsEmitter.new(layout: layout, dialect: dialect)
+      e = KvsEmitter.new(layout: layout, dialect: dialect, features: features)
       emit_box_header(e, "インスタンスの頭出し", "外側 FOR の中、内側 FOR の前")
       e.blank
       e.note "次のインスタンスのブロック先頭を Z#{KvsEmitter::Z_INSTANCE} に載せる"
@@ -3461,7 +4468,7 @@ module FaRuby
 
     # [取り込み] 内側 FOR の中、群のスクリプトの前
     def build_fetch_source
-      e = KvsEmitter.new(layout: layout, dialect: dialect)
+      e = KvsEmitter.new(layout: layout, dialect: dialect, features: features)
       emit_box_header(e, "命令の取り込み", "内側 FOR の中、群のスクリプトの前")
       e.blank
       e.note "**止まっていたら、どの群の範囲にも入らない番号を置く。**"
@@ -3481,7 +4488,7 @@ module FaRuby
 
     # [群 n] 内側 FOR の中。自分の担当番号だけ実行する
     def build_group_source(group, index)
-      e = KvsEmitter.new(layout: layout, dialect: dialect)
+      e = KvsEmitter.new(layout: layout, dialect: dialect, features: features)
       range = group_range(index)
       emit_box_header(e, format("オペコード 0x%02X - 0x%02X", range.first, range.last),
                       "内側 FOR の中 (#{index + 1} 番目の群)")
@@ -3508,7 +4515,7 @@ module FaRuby
 
     # [後始末] ラダーの外側 FOR の後に 1 回だけ動く
     def build_epilogue_source
-      e = KvsEmitter.new(layout: layout, dialect: dialect)
+      e = KvsEmitter.new(layout: layout, dialect: dialect, features: features)
       emit_box_header(e, "後始末", "外側 FOR の後")
       e.blank
       e.restore_z_registers
@@ -3638,11 +4645,18 @@ module FaRuby
       e.note "  +#{layout.offset_of(layout.reg_file_base)}~ = レジスタスタック (値スロット #{SLOT_WORDS}ワード/レジスタ)"
       e.note "  +#{layout.offset_of(layout.frame_stack_base)}~ = 呼び出しスタック " \
              "(#{MemoryLayout::FRAME_WORDS}ワード/段)"
-      e.note "  +#{layout.offset_of(layout.method_table_base)}~ = メソッド表 (1ワード/メソッド)"
+      e.note "  +#{layout.offset_of(layout.method_table_base)}~ = メソッド表 " \
+             "(クラス #{layout.max_classes} × 名前 #{layout.max_methods})"
       e.note "  +#{layout.offset_of(layout.general_global_base)}~ = 汎用グローバル変数 " \
              "(値スロット #{SLOT_WORDS}ワード/変数)"
       e.note "  +#{layout.offset_of(layout.array_pool_base)}~ = 配列プール " \
              "(#{layout.array_slot_words}ワード/スロット: 要素数 + 予備 + 要素#{layout.max_array_len}個)"
+      e.note "         見出しの +#{MemoryLayout::SLOT_MARK} が回収の印 " \
+             "(0 = 未到達、それ以外は到達したときの型タグ)"
+      e.note "  +#{layout.offset_of(layout.gc_work_base)}~ = GC 作業領域 " \
+             "(#{MemoryLayout::GC_WORK_WORDS}ワード。空き表を使い切ったときだけ走る)"
+      e.note "         +#{MemoryLayout::GC_CURSOR} が空き表のしおり " \
+             "(#{layout.max_arrays} 以上 = 空き表は空)"
       e.note ""
       e.note "実行中に変わらないものは #{layout.fixed_device_name} のバンク " \
              "#{layout.fixed_bank} (#{layout.fixed_device(0)} から) に置く。"

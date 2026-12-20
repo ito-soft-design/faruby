@@ -318,6 +318,17 @@ module FaRuby
       defs << OpcodeDef.new(0x19, "R[a] = @名前 (OP_GETGV の枝へ)", enters: 0x15)
       defs << OpcodeDef.new(0x1A, "@名前 = R[a] (OP_SETGV の枝へ)", enters: 0x16)
 
+      # クラス変数も同じ手です。
+      #
+      # **`@@n` はクラスごとに 1 枠。** 名前ではなく「どのクラスの `@@n` か」で
+      # 場所が決まるので、ホスト側がクラス番号を付けた名前で汎用グローバルの枠を
+      # 取ります (tools/plc_codegen.rb)。`C` の `@@n` と `D` の `@@n` は別です。
+      #
+      # **継承が無いので遡る必要がありません。** 親まで探すところが要らない
+      # ぶん、インスタンス変数より簡単で、VM には足すものがありません。
+      defs << OpcodeDef.new(0x1B, "R[a] = @@名前 (OP_GETGV の枝へ)", enters: 0x15)
+      defs << OpcodeDef.new(0x1C, "@@名前 = R[a] (OP_SETGV の枝へ)", enters: 0x16)
+
       # 添字アクセス。デバイス族 ($DM[100 + i])・配列 (a[0])・ハッシュ・
       # 文字列 (s[0]) が通る。OP_GETIDX / OP_SETIDX は専用命令なので
       # メソッド呼び出しは要らない。
@@ -359,7 +370,7 @@ module FaRuby
 
       # faRuby の設定 (FARUBY_ で始まる定数) だけを見る。
       # それ以外の定数は利用者のものなので何もしない。
-      defs << OpcodeDef.new(0x1E, "FARUBY_ の設定なら VM 状態へ書く") do |vm|
+      defs << OpcodeDef.new(0x1E, "定数 symbols[b] = R[a] (設定なら VM 状態へ)") do |vm|
         vm.set_constant(:a, :b)
       end
 
@@ -393,13 +404,36 @@ module FaRuby
         vm.if_nil(:a) { vm.jump_relative(:b) }
       end
 
+      # --- クラス ---
+      #
+      # **クラスは実行時に作りません。** ホストがコンパイル時に番号を振って
+      # シンボル表に入れてあるので、OP_CLASS も OP_GETCONST も読んで置くだけ。
+      # 本体を走らせる OP_EXEC だけがフレームを積む。
+
+      defs << OpcodeDef.new(0x5C, "R[a] = クラス symbols[b]") do |vm|
+        vm.load_class(:a, :b, UNKNOWN_METHOD_ERROR)
+      end
+
+      defs << OpcodeDef.new(0x1D, "R[a] = 定数 symbols[b] (クラス名か利用者の定数)") do |vm|
+        vm.load_constant(:a, :b, UNKNOWN_METHOD_ERROR)
+      end
+
+      # クラス本体を R[a] を self として実行する
+      #
+      # **メソッド呼び出しと同じ経路。** レジスタ窓を R[a] までずらすので、
+      # 本体から見た R[0] が R[a] (そのクラス) になり、中の OP_TCLASS が
+      # それを読む。
+      defs << OpcodeDef.new(0x5E, "クラス本体 (子 irep b) を R[a] を self として実行") do |vm|
+        vm.exec_class_body(:a, :b, IREP_INDEX_ERROR, CALL_DEPTH_ERROR)
+      end
+
       # --- メソッドの定義 ---
       #
       # def は OP_TCLASS + OP_METHOD + OP_DEF の3命令になる。
-      # トップレベルにクラスは無いため、定義先は self (main) 固定。
+      # 定義先は self で、クラス本体ではそのクラス、トップレベルでは main。
 
-      defs << OpcodeDef.new(0x63, "R[a] = 定義先クラス (トップレベルは main)") do |vm|
-        vm.set_reg_special(:a, VmConstants::TT_OBJECT)
+      defs << OpcodeDef.new(0x63, "R[a] = 定義先クラス (self。トップレベルは main)") do |vm|
+        vm.target_class(:a)
       end
 
       defs << OpcodeDef.new(0x58, "R[a] = 子 irep b への参照") do |vm|
@@ -430,7 +464,7 @@ module FaRuby
       # VM は再帰できないため、反復はフレームの状態として持つ。
       defs << OpcodeDef.new(0x30, "R[a].symbols[b](R[a+1]..) { ブロック }") do |vm|
         vm.send_block_method(:a, :b, :c, UNKNOWN_METHOD_ERROR, METHOD_TYPE_ERROR,
-                             BLOCK_ERROR, CALL_DEPTH_ERROR)
+                             BLOCK_ERROR, CALL_DEPTH_ERROR, HEAP_ERROR)
       end
 
       # ブロックの中の break。反復を打ち切り、値を呼び出し全体の値にする
@@ -526,6 +560,18 @@ module FaRuby
         defs << OpcodeDef.new(code, "R[a] = (R[a] #{OPERATOR_TEXT[op]} R[a+1]) ? true : false") do |vm|
           vm.set_reg_cmp(:a, op)
         end
+      end
+
+      # 次の命令のオペランド b を 2 バイトで読む
+      #
+      # **mruby は b が 255 を超えるとこれを前に置きます** (実測: 256 個目の
+      # 名前から)。旗を立てるだけで、取り込みが次の命令で見ます。
+      #
+      # **`OP_EXT1` / `OP_EXT3` は実装しません。** あちらが広げる a は
+      # レジスタ番号で、`max_regs` (既定 80) を超える形は faRuby では
+      # 作れないためです。来たら「未知のオペコード」で止まります。
+      defs << OpcodeDef.new(0x67, "次の命令のオペランド b を 2 バイトで読む") do |vm|
+        vm.set_ext2
       end
 
       defs << OpcodeDef.new(0x69, "VM 停止") do |vm|

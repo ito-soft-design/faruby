@@ -110,17 +110,60 @@ module FaRuby
       set_reg_arith(name, :add)
     end
 
+    # Class#new。オブジェクトを確保して initialize を呼ぶ
+    #
+    # **レシーバはクラスです** (`TT_CLASS`)。プールのスロットを 1 つ取り、
+    # 見出しにクラス番号を入れ、値スロットをインスタンス変数に使います。
+    #
+    # **`initialize` があれば呼びます。** 戻り値で上書きされないよう、
+    # 専用のフレーム種別 (`FRAME_KIND_NEW`) を積みます。
+    def new_object(index, argc, unknown_code, type_code, heap_code, depth_code)
+      # **組み込みクラスは作るものが違う。** メソッド表の行も持たない
+      if read_reg_tag(index) == TT_BUILTIN_CLASS
+        return new_builtin(index, argc, unknown_code, type_code, heap_code)
+      end
+
+      slot = allocate_slot
+      return vm_error(heap_code) unless slot
+
+      class_number = read_reg(index)
+      base = layout.array_slot_addr(slot)
+      @em.write_u16(base + MemoryLayout::OBJECT_CLASS, class_number)
+      # インスタンス変数は未代入 (TT_EMPTY) から始める
+      layout.max_array_len.times do |i|
+      SLOT_WORDS.times { |w| @em.write_u16(layout.array_element_addr(slot, i) + w, 0) }
+      end
+      # **値は スロット + 1 です。** 0 は main なので、そのままだと
+      # スロット 0 のオブジェクトと見分けが付きません
+      write_slot(index, TT_OBJECT, slot + 1)
+      commit_slot(slot)
+
+      init_id = @em.read_u16(layout.init_method_id_addr)
+      return if init_id.zero?
+
+      irep = @em.read_u16(layout.method_table_addr(class_number, init_id))
+      return if irep == METHOD_UNDEFINED
+      return vm_error(depth_code) if frame_sp >= layout.max_frames
+
+      push_frame(index * SLOT_WORDS, kind: MemoryLayout::FRAME_KIND_NEW)
+      @em.write_u16(layout.call_argc_addr, argc)
+      switch_to_irep(irep)
+      return vm_error(depth_code) unless register_window_fits?
+
+      @em.write_u16(layout.pc_addr, 0)
+    end
+
     # R[a] = R[a] + R[a+1] を新しいスロットに作る (文字列の +)
     def concat_new_string(index, heap_code)
-      slot = array_sp
-      return vm_error(heap_code) if slot >= layout.max_arrays
+      slot = allocate_slot
+      return vm_error(heap_code) unless slot
 
       bytes = string_bytes(read_reg(index)) + string_bytes(read_reg(index + 1))
       return vm_error(heap_code) if bytes.bytesize > layout.max_string_bytes
 
       write_string_slot(slot, bytes)
       write_slot(index, TT_STRING, slot)
-      @em.write_u16(layout.array_sp_addr, slot + 1)
+      commit_slot(slot)
     end
 
     # R[a] = R[a] + R[a+1] (OP_STRCAT)。継ぎ足す先をそのまま伸ばす
@@ -167,6 +210,14 @@ module FaRuby
     def set_reg_cmp(name, op)
       index = operand(name)
       write_bool(index, cmp(op, numeric_value(index), numeric_value(index + 1)))
+    end
+
+    # R[a] = self (OP_TCLASS)。**クラス本体ではそのクラスになります**
+    def target_class(name) = move_reg_from_self(name)
+
+    # R[a] = R[0]
+    def move_reg_from_self(name)
+      write_slot(operand(name), read_reg_tag(0), read_reg(0))
     end
 
     def set_reg_special(name, tag)
@@ -248,6 +299,11 @@ module FaRuby
     # 転送前に分かるので、実行時に幅を見る必要は無い。
     def load_global_into_reg(dest, sym_operand, heap_code)
       type, addr, access, kind = device_entry(operand(sym_operand))
+      # **クラスのインスタンス変数はレシーバの中。** 種別で分かるので
+      # self の型を見る必要はありません (ホストが解決済み)
+      # **索引はシンボル表の 1 ワード目** (device_entry の 1 つ目)
+      return copy_slot_into_reg(ivar_addr(type), operand(dest)) if kind == SYMBOL_KIND_IVAR
+
       dev = device_memory(type)
       return vm_error(0x15) unless dev
       return copy_slot_into_reg(addr, operand(dest)) if kind == SYMBOL_KIND_GLOBAL
@@ -286,8 +342,9 @@ module FaRuby
       return vm_error(error_code) if width.zero?
       return vm_error(heap_code) if width > layout.max_string_bytes
 
-      slot = array_sp
-      return vm_error(heap_code) if slot >= layout.max_arrays
+      slot = allocate_slot
+
+      return vm_error(heap_code) unless slot
 
       bytes = +""
       ((width + 1) / 2).times do |i|
@@ -296,7 +353,7 @@ module FaRuby
       end
       write_string_slot(slot, bytes.byteslice(0, width))
       write_slot(index, TT_STRING, slot)
-      @em.write_u16(layout.array_sp_addr, slot + 1)
+      commit_slot(slot)
     end
 
     # --- メソッドの定義と呼び出し ---
@@ -331,9 +388,9 @@ module FaRuby
     # OP_ARRAY は dest と first が同じレジスタなので、要素を写し終えてから
     # R[dest] を書く。
     def new_array(dest_name, first_name, count_name, error_code)
-      index = array_sp
+      index = allocate_slot
       count = operand(count_name)
-      return vm_error(error_code) if index >= layout.max_arrays
+      return vm_error(error_code) unless index
       return vm_error(error_code) if count > layout.max_array_len
 
       @em.write_u16(layout.array_slot_addr(index) + MemoryLayout::ARRAY_LENGTH, count)
@@ -344,37 +401,214 @@ module FaRuby
         @em.write_s32(addr + SLOT_VALUE_OFFSET, read_reg(first + i))
       end
       write_slot(operand(dest_name), TT_ARRAY, index)
-      @em.write_u16(layout.array_sp_addr, index + 1)
+      commit_slot(index)
     end
+
+    # --- 配列プールの確保 ---
+    #
+    # **生成コードと同じ手順です** (`kvs_generator.rb` の `alloc_*` /
+    # `collect_pool`)。順に渡し、尽きたら回収して印の付かなかったスロットを
+    # 1 つ返します。見つからなければ nil で、呼ぶ側がエラーにします。
 
     # 次に渡すスロット番号
     def array_sp = @em.read_u16(layout.array_sp_addr)
+
+    # これから使うスロット。尽きていたら回収して探す
+    def allocate_slot
+      sp = array_sp
+      return sp if sp < layout.max_arrays
+
+      collect_pool
+    end
+
+    # 使い終わったら呼ぶ。**順に渡したぶんだけ進める** —
+    # 回収で返ってきたスロットでは ARRAY_SP を動かさない
+    def commit_slot(slot)
+      @em.write_u16(layout.array_sp_addr, slot + 1) if slot == array_sp
+    end
+
+    # 使い切ったときだけ走る回収
+    def collect_pool
+      layout.max_arrays.times do |slot|
+        @em.write_u16(layout.slot_mark_addr(slot), 0)
+        @em.write_u16(layout.slot_scanned_addr(slot), 0)
+      end
+      layout.max_regs.times { |i| mark_from_slot(layout.reg_slot_addr(i)) }
+      layout.max_globals.times { |i| mark_from_slot(layout.general_global_slot_addr(i)) }
+      # 確保してレジスタへ書くまでのスロット。**まだどこからも届かない**
+      pinned = @em.read_u16(layout.gc_pinned_addr)
+      mark_slot(pinned - 1, TT_ARRAY) if pinned.positive?
+      propagate_marks
+      (0...layout.max_arrays).find { |slot| @em.read_u16(layout.slot_mark_addr(slot)).zero? }
+    end
+
+    # 到達性を伝播する
+    #
+    # **印の付いたスロットの中身も辿ります。** オブジェクトのインスタンス
+    # 変数・ハッシュの要素・入れ子の配列が、プールの中から他のスロットを
+    # 指すためです。印が増えなくなったら終わり、最悪 max_arrays 周です。
+    def propagate_marks
+      layout.max_arrays.times do
+        @em.write_u16(layout.gc_changed_addr, 0)
+        layout.max_arrays.times { |slot| scan_marked_slot(slot) }
+        break if @em.read_u16(layout.gc_changed_addr).zero?
+      end
+    end
+
+    def scan_marked_slot(slot)
+      mark = @em.read_u16(layout.slot_mark_addr(slot))
+      return if mark.zero?
+      return unless @em.read_u16(layout.slot_scanned_addr(slot)).zero?
+
+      @em.write_u16(layout.slot_scanned_addr(slot), 1)
+      # 文字列の中身はバイト列。辿らない
+      return if mark == TT_STRING
+
+      # オブジェクトのインスタンス変数は容量いっぱい。配列は要素数まで
+      count = mark == TT_OBJECT ? layout.max_array_len : array_length(slot)
+      count.times { |i| mark_from_slot(layout.array_element_addr(slot, i)) }
+    end
+
+    # その値スロットが指しているスロットに印を付ける
+    #
+    # **プールを指す型タグは TT_STRING から TT_OBJECT まで連続しています。**
+    def mark_from_slot(addr)
+      tag = @em.read_u16(addr + SLOT_TYPE_OFFSET)
+      return unless tag >= TT_STRING && tag <= TT_OBJECT
+
+      value = @em.read_u16(addr + SLOT_VALUE_OFFSET)
+      case tag
+      when TT_HASH
+        # 鍵と値で 2 本。どちらも配列として印を付ける
+        mark_slot(value, TT_ARRAY)
+        mark_slot(@em.read_u16(addr + SLOT_VALUE_OFFSET + 1), TT_ARRAY)
+      when TT_OBJECT
+        # **値は スロット + 1。** 0 は main でスロットを持たない
+        mark_slot(value - 1, TT_OBJECT) if value.positive?
+      else
+        mark_slot(value, tag)
+      end
+    end
+
+    # **まだ印の無いものにだけ書きます。** 付いている印を上から書くと、
+    # ハッシュ経由で配列として印を付けたものを別の型に変えてしまいます
+    def mark_slot(slot, tag)
+      return unless @em.read_u16(layout.slot_mark_addr(slot)).zero?
+
+      @em.write_u16(layout.slot_mark_addr(slot), tag)
+      @em.write_u16(layout.gc_changed_addr, 1)
+    end
 
     # --- ハッシュ ---
     #
     # 実体は配列 2 本 (鍵と値)。値スロットの下位に鍵の配列、上位に値の配列の
     # スロット番号を入れる。専用のプールは作らない。
 
+    # Array.new / Hash.new
+    #
+    # **引数の数はここで見る。** `new` は表と突き合わせないので
+    # (クラスごとに違うため)、組み込みは自分で数える。
+    def new_builtin(index, argc, unknown_code, type_code, heap_code)
+      return new_builtin_hash(index, argc, unknown_code, heap_code) if
+        read_reg(index) == BUILTIN_CLASS_HASH
+
+      return vm_error(unknown_code) if argc > 2
+      return new_array_slot(index, 0, nil, heap_code) if argc.zero?
+
+      size = index + 1
+      return vm_error(type_code) unless read_reg_tag(size) == TT_INTEGER
+      return vm_error(type_code) if read_reg(size).negative?
+      # **1 スロットに収まらない大きさ。** 配列の容量と同じ上限
+      return vm_error(heap_code) if read_reg(size) > layout.max_array_len
+
+      new_array_slot(index, read_reg(size), argc == 2 ? index + 2 : nil, heap_code)
+    end
+
+    # 配列を 1 つ確保して R[index] に置く。fill が nil なら nil で埋める
+    def new_array_slot(index, size, fill, heap_code)
+      slot = allocate_slot
+      return vm_error(heap_code) unless slot
+
+      set_array_length(slot, size)
+      size.times do |i|
+        if fill
+          write_array_element(slot, i, read_reg_tag(fill), read_reg(fill))
+        else
+          write_array_element(slot, i, TT_NIL, 0)
+        end
+      end
+      write_slot(index, TT_ARRAY, slot)
+      commit_slot(slot)
+    end
+
+    # Hash.new。**引数は取れない** — 既定値 (`Hash.new(0)`) を覚える場所が無い
+    def new_builtin_hash(index, argc, unknown_code, heap_code)
+      return vm_error(unknown_code) unless argc.zero?
+
+      keys = allocate_slot
+      return vm_error(heap_code) unless keys
+
+      set_array_length(keys, 0)
+      # **レジスタへ書くまで守る。** 2 本目の確保が回収を起こしたとき、
+      # 1 本目はまだどのレジスタからも届かない
+      @em.write_u16(layout.gc_pinned_addr, keys + 1)
+      commit_slot(keys)
+
+      values = allocate_slot
+      unless values
+        @em.write_u16(layout.gc_pinned_addr, 0)
+        return vm_error(heap_code)
+      end
+
+      set_array_length(values, 0)
+      commit_slot(values)
+      @em.write_u16(reg_type_addr(index), TT_HASH)
+      @em.write_u16(reg_addr(index), keys)
+      @em.write_u16(reg_addr(index) + 1, values)
+      @em.write_u16(layout.gc_pinned_addr, 0)
+    end
+
     # R[a] = { R[a] => R[a+1], .. } (OP_HASH)
+    #
+    # **鍵の配列と値の配列を別々に取ります。** 回収が返すスロットは連続
+    # しないためです。読む側は値スロットの +1 と +2 に番号を別々に持って
+    # いるので、離れていても変わりません (doc/gc.md)。
     def new_hash(name, count_name, error_code)
-      keys = array_sp
       count = operand(count_name)
-      return vm_error(error_code) if keys + 1 >= layout.max_arrays
+      keys = allocate_slot
+      return vm_error(error_code) unless keys
       return vm_error(error_code) if count > layout.max_array_len
 
-      values = keys + 1
-      set_array_length(keys, count)
-      set_array_length(values, count)
+      # **要素数は 0 にしておく。** まだ中身が無いので回収に要素を見せない
+      set_array_length(keys, 0)
+      # **レジスタへ書くまで守る。** 2 本目の確保が回収を起こしたとき、
+      # 1 本目はまだどのレジスタからも届かない
+      @em.write_u16(layout.gc_pinned_addr, keys + 1)
+      commit_slot(keys)
+
+      values = allocate_slot
+      unless values
+        @em.write_u16(layout.gc_pinned_addr, 0)
+        return vm_error(error_code)
+      end
+
+      set_array_length(values, 0)
+      commit_slot(values)
       first = operand(name)
       count.times do |i|
         write_array_element(keys, i, read_reg_tag(first + i * 2), read_reg(first + i * 2))
         write_array_element(values, i, read_reg_tag(first + i * 2 + 1), read_reg(first + i * 2 + 1))
       end
 
+      # 写し終えたので要素数を入れる
+      set_array_length(keys, count)
+      set_array_length(values, count)
+
       @em.write_u16(reg_type_addr(operand(name)), TT_HASH)
       @em.write_u16(reg_addr(operand(name)), keys)
       @em.write_u16(reg_addr(operand(name)) + 1, values)
-      @em.write_u16(layout.array_sp_addr, values + 1)
+      # レジスタから届くようになったので守りを解く
+      @em.write_u16(layout.gc_pinned_addr, 0)
     end
 
     # 鍵の配列と値の配列のスロット番号
@@ -437,8 +671,9 @@ module FaRuby
       offset = @fixed.read_u16(slot)
       length = @fixed.read_u16(slot + 1)
 
-      index = array_sp
-      return vm_error(error_code) if index >= layout.max_arrays
+      index = allocate_slot
+
+      return vm_error(error_code) unless index
       return vm_error(error_code) if length > layout.max_string_bytes
 
       set_array_length(index, length)
@@ -447,7 +682,7 @@ module FaRuby
                       @fixed.read_u16(layout.string_addr(offset + i)))
       end
       write_slot(operand(name), TT_STRING, index)
-      @em.write_u16(layout.array_sp_addr, index + 1)
+      commit_slot(index)
     end
 
     # 文字列スロットのバイト列を取り出す (シミュレータの検査用)
@@ -518,12 +753,13 @@ module FaRuby
         return write_slot(index, TT_NIL, TT_CANONICAL_VALUE.fetch(TT_NIL))
       end
 
-      new_slot = array_sp
-      return vm_error(heap_code) if new_slot >= layout.max_arrays
+      new_slot = allocate_slot
+
+      return vm_error(heap_code) unless new_slot
 
       write_string_slot(new_slot, string_bytes(slot).byteslice(found, found_end - found))
       write_slot(index, TT_STRING, new_slot)
-      @em.write_u16(layout.array_sp_addr, new_slot + 1)
+      commit_slot(new_slot)
     end
 
     # 定数への代入 (OP_SETCONST)
@@ -531,7 +767,10 @@ module FaRuby
     # faRuby の設定 (FARUBY_ で始まる名前) だけを VM 状態へ書く。
     # それ以外の定数は利用者のものなので何もしない。
     def set_constant(name, sym_name)
-      setting, _, _, kind = device_entry(operand(sym_name))
+      setting, addr, _argc, kind = device_entry(operand(sym_name))
+      # 利用者の定数は値スロットへ。**再代入も通します** (Ruby は警告するが
+      # 見分けるには「もう書いたか」を覚える場所が要る)
+      return copy_reg_into_slot(operand(name), addr) if kind == SYMBOL_KIND_GLOBAL
       return unless kind == SYMBOL_KIND_SETTING
       return unless setting == SETTING_STR_FILL
 
@@ -581,9 +820,96 @@ module FaRuby
       body = operand(name) + 1
       return vm_error(error_code) unless read_reg_tag(body) == TT_PROC
 
+      # 定義先は R[a]。`OP_TCLASS` がクラス本体ではそのクラス、
+      # トップレベルでは main (`TT_OBJECT` の 0) を置いている
+      class_number = class_of_reg(operand(name))
+      return vm_error(error_code) unless class_number
+
       # 本体の irep は値スロットの下位ワード (上位は定義元のフレーム)
-      @em.write_u16(layout.method_table_addr(method_id), @em.read_u16(reg_addr(body)))
+      @em.write_u16(layout.method_table_addr(class_number, method_id),
+                    @em.read_u16(reg_addr(body)))
       write_slot(operand(name), TT_SYMBOL, operand(sym_name))
+    end
+
+    # レジスタが指すクラスの番号。クラスでなければ nil
+    #
+    # **`main` もクラスの 0 行目です。** トップレベルの self は `TT_OBJECT` の
+    # 値 0 で、`def` はそこへ登録されます。
+    def class_of_reg(index)
+      case read_reg_tag(index)
+      when TT_CLASS then read_reg(index)
+      when TT_OBJECT then read_reg(index).zero? ? CLASS_MAIN : object_class(read_reg(index))
+      end
+    end
+
+    # インスタンス変数 n 番目の値スロットのアドレス
+    #
+    # **self (R[0]) が持っているスロット番号**から求めます。値は
+    # スロット + 1 です (0 は main)。
+    def ivar_addr(index)
+      layout.array_element_addr(read_reg(0) - 1, index)
+    end
+
+    # オブジェクトのクラス。見出しに入れたクラス番号を読む
+    #
+    # **値は スロット + 1** です (0 は main)。
+    def object_class(value)
+      @em.read_u16(layout.array_slot_addr(value - 1) + MemoryLayout::OBJECT_CLASS)
+    end
+
+    # レシーバのクラス。メソッド探索の行を決める
+    #
+    # **クラスでもオブジェクトでもなければ main の行を見ます。** `3.times` の
+    # ブロックの中では R[0] がレシーバ (整数) になっていて self が残らないため、
+    # `OP_SSEND` のレシーバが整数で届きます。1 本の表だったころと同じ行を
+    # 引くので、いまのプログラムの動きは変わりません。
+    #
+    # **オブジェクトを入れたら見直すところです** (doc/classes.md の段階 3)。
+    def receiver_class(index) = class_of_reg(index) || CLASS_MAIN
+
+    # R[a] = クラス (OP_CLASS / OP_GETCONST)
+    #
+    # **実行時にクラスを作りません。** ホストがコンパイル時に番号を振って
+    # シンボル表に入れてあるので、読んで置くだけです。
+    def load_class(name, sym_name, error_code)
+      class_number, _unused, _argc, kind = device_entry(operand(sym_name))
+      return vm_error(error_code) unless kind == SYMBOL_KIND_CLASS
+
+      write_slot(operand(name), TT_CLASS, class_number)
+    end
+
+    # R[a] = 定数 (OP_GETCONST)
+    #
+    # **クラス名と利用者の定数が同じ命令で来ます。** 種別で分けます。
+    # 定数は汎用グローバルと同じ値スロットなので、読み方も同じです。
+    def load_constant(name, sym_name, error_code)
+      first, addr, _argc, kind = device_entry(operand(sym_name))
+      return write_slot(operand(name), TT_CLASS, first) if kind == SYMBOL_KIND_CLASS
+      # 組み込みクラス (Array / Hash)。**番号を置くだけ**
+      if kind == SYMBOL_KIND_BUILTIN_CLASS
+        return write_slot(operand(name), TT_BUILTIN_CLASS, first)
+      end
+      return copy_slot_into_reg(addr, operand(name)) if kind == SYMBOL_KIND_GLOBAL
+
+      vm_error(error_code)
+    end
+
+    # クラス本体を実行する (OP_EXEC)
+    #
+    # **メソッド呼び出しと同じ経路です。** フレームを積んでレジスタ窓を
+    # R[a] までずらすので、本体から見た R[0] が R[a] (そのクラス) になり、
+    # 中の `OP_TCLASS` がそれを読みます。
+    def exec_class_body(name, child_name, error_code, depth_code)
+      index = child_irep(child_name)
+      return vm_error(error_code) unless index
+      return vm_error(depth_code) if frame_sp >= layout.max_frames
+
+      push_frame(operand(name) * SLOT_WORDS)
+      @em.write_u16(layout.call_argc_addr, 0)
+      switch_to_irep(index)
+      return vm_error(depth_code) unless register_window_fits?
+
+      @em.write_u16(layout.pc_addr, 0)
     end
 
     # R[a] = self.メソッド(R[a+1]..) (OP_SSEND)
@@ -598,7 +924,11 @@ module FaRuby
     def call_user_method(index, method_id, argc, unknown_code, depth_code)
       return vm_error(unknown_code) if method_id == METHOD_ID_NONE
 
-      irep = @em.read_u16(layout.method_table_addr(method_id))
+      # **行はレシーバのクラスで決まります。** 呼ぶ側は知らないので実行時
+      class_number = receiver_class(index)
+      return vm_error(unknown_code) unless class_number
+
+      irep = @em.read_u16(layout.method_table_addr(class_number, method_id))
       return vm_error(unknown_code) if irep == METHOD_UNDEFINED
       return vm_error(depth_code) if frame_sp >= layout.max_frames
 
@@ -648,9 +978,11 @@ module FaRuby
       return vm_finish if frame_sp.zero?
 
       addr = layout.frame_addr(current_frame)
-      if @em.read_u16(addr + MemoryLayout::FRAME_KIND) >= MemoryLayout::FRAME_KIND_ITERATE
-        return advance_iteration(addr)
-      end
+      kind = @em.read_u16(addr + MemoryLayout::FRAME_KIND)
+      # **`new` は戻り値を写しません。** R[0] に残っているのは確保した
+      # オブジェクトで、それがそのまま `Counter.new` の値になります
+      return pop_frame if kind == MemoryLayout::FRAME_KIND_NEW
+      return advance_iteration(addr, name) if kind >= MemoryLayout::FRAME_KIND_ITERATE
 
       # R[a] を R[0] へ写す。R[0] は呼んだ側の R[a] と同じ場所
       index = operand(name)
@@ -659,18 +991,61 @@ module FaRuby
     end
 
     # 次の回があれば入り直し、無ければ抜ける
-    def advance_iteration(addr)
+    #
+    # **any? / all? / none? はここでブロックの値を見る。** ほかの反復は
+    # ブロックの値を捨てるが、述語は毎回それが答えになりうる。
+    def advance_iteration(addr, name)
+      kind = @em.read_u16(addr + MemoryLayout::FRAME_KIND)
       index = @em.read_s32(addr + MemoryLayout::FRAME_INDEX) + 1
       # loop は上限が無い。**break でしか終わらない**
-      if @em.read_u16(addr + MemoryLayout::FRAME_KIND) == MemoryLayout::FRAME_KIND_LOOP
-        index = @em.read_s32(addr + MemoryLayout::FRAME_LIMIT)
+      index = @em.read_s32(addr + MemoryLayout::FRAME_LIMIT) if kind == MemoryLayout::FRAME_KIND_LOOP
+      # **Array.new はブロックの値を要素へ書く。** 添字は増やす前のもの
+      if kind == MemoryLayout::FRAME_KIND_ARRAY_FILL
+        write_array_element(read_reg(0), index - 1,
+                            read_reg_tag(operand(name)), read_reg(operand(name)))
       end
-      # 反復の終わり。R[0] にはレシーバが残っており、それが呼び出しの値になる
-      return pop_frame if index > @em.read_s32(addr + MemoryLayout::FRAME_LIMIT)
+      # 述語が答えを出したら残りは見ない (R[0] には答えが入っている)
+      return pop_frame if predicate_stops?(kind, name)
+
+      if index > @em.read_s32(addr + MemoryLayout::FRAME_LIMIT)
+        # 反復の終わり。R[0] にはレシーバが残っており、それが呼び出しの値になる
+        # **述語だけは R[0] を答えに書き換える**
+        predicate_exhausted(kind)
+        return pop_frame
+      end
 
       @em.write_s32(addr + MemoryLayout::FRAME_INDEX, index)
       set_block_argument(addr, index)
       @em.write_u16(layout.pc_addr, 0)
+    end
+
+    # ブロックの値を見て打ち切るか決める。打ち切るなら R[0] に答えを書く
+    #
+    # **R[0] を潰してよい。** もう要素を取り出さないので、レシーバの場所が
+    # そのまま答えの置き場になる (呼んだ側の R[a] と同じ場所)。
+    def predicate_stops?(kind, name)
+      rule = MemoryLayout::PREDICATE_RULES[kind]
+      return false unless rule
+
+      stop_on_true, stopped = rule
+      return false unless (read_reg_tag(operand(name)) > TT_FALSE) == stop_on_true
+
+      write_bool(0, stopped)
+      true
+    end
+
+    # 最後まで打ち切られなかったときの答え。**止まったときの逆**
+    def predicate_exhausted(kind)
+      rule = MemoryLayout::PREDICATE_RULES[kind]
+      return unless rule
+
+      write_bool(0, !rule[1])
+    end
+
+    # スロットに true / false を書く
+    def write_bool(index, value)
+      tag = value ? TT_TRUE : TT_FALSE
+      write_slot(index, tag, TT_CANONICAL_VALUE.fetch(tag))
     end
 
     # ブロックに渡す値と引数の数を書く
@@ -686,18 +1061,26 @@ module FaRuby
       when MemoryLayout::FRAME_KIND_LOOP
         # loop はブロックに何も渡さない。Ruby の loop { |i| } も i は nil
         @em.write_u16(layout.call_argc_addr, 0)
-      when MemoryLayout::FRAME_KIND_HASH_EACH
-        # h.each は鍵と値を渡す。レシーバのハッシュは R[0] に残っている
-        keys, values = hash_slots(0)
-        copy_element_into_reg(keys, index, 1)
-        copy_element_into_reg(values, index, 2)
-        @em.write_u16(layout.call_argc_addr, 2)
-      when MemoryLayout::FRAME_KIND_EACH
-        copy_element_into_reg(read_reg(0), index, 1)
-        @em.write_u16(layout.call_argc_addr, 1)
-      else
+      when MemoryLayout::FRAME_KIND_ITERATE, MemoryLayout::FRAME_KIND_ARRAY_FILL
+        # times / upto / Array.new は添字を渡す
+        #
+        # **Array.new は R[0] が配列なので、種別で見分けないといけない。**
+        # 下のコレクションの枝に落ちると要素を渡してしまう
         write_slot(1, TT_INTEGER, index)
         @em.write_u16(layout.call_argc_addr, 1)
+      else
+        # **残りはコレクションの反復** (each / any? / all? / none?)。
+        # 渡す値は種別ではなく R[0] (レシーバ) の型タグで決まる —
+        # 述語は配列とハッシュで種別を分けていないため
+        if read_reg_tag(0) == TT_HASH
+          keys, values = hash_slots(0)
+          copy_element_into_reg(keys, index, 1)
+          copy_element_into_reg(values, index, 2)
+          @em.write_u16(layout.call_argc_addr, 2)
+        else
+          copy_element_into_reg(read_reg(0), index, 1)
+          @em.write_u16(layout.call_argc_addr, 1)
+        end
       end
     end
 
@@ -721,39 +1104,93 @@ module FaRuby
 
     # R[a].メソッド(R[a+1]..) { ブロック } (OP_SENDB)
     def send_block_method(name, sym_name, argc_name, unknown_code, type_code,
-                          block_code, depth_code)
+                          block_code, depth_code, heap_code)
       code, _id, argc, kind = device_entry(operand(sym_name))
       return vm_error(unknown_code) unless kind == SYMBOL_KIND_METHOD
       # ブロックを取るメソッドはレシーバの型で並んでいるため連続していない
       return vm_error(unknown_code) unless BLOCK_METHODS.include?(code)
-      return vm_error(unknown_code) unless operand(argc_name) == argc
+      # **new だけ引数の数を突き合わせません** (ブロック無しと同じ理由)
+      if code != METHOD_NEW && operand(argc_name) != argc
+        return vm_error(unknown_code)
+      end
 
       index = operand(name)
       return vm_error(type_code) unless receiver_type_ok?(code, read_reg_tag(index))
 
       # ブロックは引数の後ろ R[a + 引数の数 + 1] にある
-      block = index + argc + 1
+      #
+      # **渡された数で数えます。** 表の数ではありません — `new` だけは
+      # 表が 0 で実際は 1 なので、表の数だと大きさを載せた場所を見てしまう
+      block = index + operand(argc_name) + 1
       return vm_error(block_code) unless read_reg_tag(block) == TT_PROC
 
-      from, limit = iteration_range(code, index, argc)
+      from, limit = iteration_range(code, index, argc, heap_code)
       return vm_error(type_code) unless from
-      # 1 回も回らないときはレシーバがそのまま呼び出しの値になる
-      return if from > limit
+      # 1 回も回らないとき。each / times / upto はレシーバがそのまま値になる。
+      # **述語だけは答えを書く** (空の any? は false、all? と none? は true)
+      return empty_predicate_result(code, index) if from > limit
 
       enter_iteration(index, block, from, limit, depth_code, code)
     end
 
+    # 1 回も回らなかった述語の答え。フレームを積まないのでここで決まる
+    def empty_predicate_result(code, index)
+      kind = MemoryLayout::PREDICATE_FRAME_KINDS[code]
+      return unless kind
+
+      write_bool(index, !MemoryLayout::PREDICATE_RULES.fetch(kind)[1])
+    end
+
     # 反復の範囲 [開始, 上限]。扱えない型なら nil
-    def iteration_range(code, index, _argc)
+    def iteration_range(code, index, _argc, heap_code = nil)
       # loop は上限が無い。どちらも 0 にしておき、比較は種別で飛ばす
       return [0, 0] if code == METHOD_LOOP
       return [0, read_reg(index) - 1] if code == METHOD_TIMES
-      return [0, collection_length(index) - 1] if code == METHOD_EACH
+      return array_fill_range(index, heap_code) if code == METHOD_NEW
+      # **残りはコレクションの反復** (each / any? / all? / none?)
+      unless code == METHOD_UPTO
+        return [0, collection_length(index) - 1]
+      end
 
       limit = index + 1
       return nil unless read_reg_tag(limit) == TT_INTEGER
 
       [read_reg(index), read_reg(limit)]
+    end
+
+    # Array.new(n) { |i| } の準備。**先に配列を確保して R[a] に置く**
+    #
+    # R[0] (= 呼んだ側の R[a]) が反復の間ずっと配列を指すので、書き込む先を
+    # 毎回そこから引ける。尽きればそれがそのまま呼び出しの値になる。
+    #
+    # 受け手が Array でなければ nil を返す。呼ぶ側が型のエラーにする
+    # (`Counter.new { }` もここで落ちる)。
+    def array_fill_range(index, heap_code)
+      return nil unless read_reg_tag(index) == TT_BUILTIN_CLASS
+      return nil unless read_reg(index) == BUILTIN_CLASS_ARRAY
+      return nil unless read_reg_tag(index + 1) == TT_INTEGER
+
+      size = read_reg(index + 1)
+      return nil if size.negative?
+
+      # **容量と空きは heap_code で止める。** nil を返すと呼ぶ側が
+      # 型のエラー (4) にしてしまうので、ここで書いて 1 回も回らない範囲を返す
+      if size > layout.max_array_len
+        vm_error(heap_code)
+        return [1, 0]
+      end
+
+      slot = allocate_slot
+      unless slot
+        vm_error(heap_code)
+        return [1, 0]
+      end
+
+      set_array_length(slot, size)
+      size.times { |i| write_array_element(slot, i, TT_NIL, 0) }
+      write_slot(index, TT_ARRAY, slot)
+      commit_slot(slot)
+      [0, size - 1]
     end
 
     # 反復フレームを積み、ブロックの本体へ移る
@@ -778,8 +1215,15 @@ module FaRuby
     end
 
     # 反復フレームの種別。ブロックに何を渡すかが決まる
+    # **述語は渡す値を種別で分けない。** R[0] の型タグで決まるので、
+    # 種別が持つのは「ブロックの値をどう使うか」だけ。
     def iteration_frame_kind(code, tag)
       return MemoryLayout::FRAME_KIND_LOOP if code == METHOD_LOOP
+
+      return MemoryLayout::FRAME_KIND_ARRAY_FILL if code == METHOD_NEW
+
+      predicate = MemoryLayout::PREDICATE_FRAME_KINDS[code]
+      return predicate if predicate
       return MemoryLayout::FRAME_KIND_ITERATE unless code == METHOD_EACH
       return MemoryLayout::FRAME_KIND_HASH_EACH if tag == TT_HASH
 
@@ -815,20 +1259,23 @@ module FaRuby
       return vm_error(unknown_code) unless kind == SYMBOL_KIND_METHOD
       unless code == METHOD_NONE
         return dispatch_builtin(code, index, operand(argc_name), argc,
-                                unknown_code, type_code, zero_code, heap_code)
+                                unknown_code, type_code, zero_code, heap_code, depth_code)
       end
 
       call_user_method(index, method_id, operand(argc_name), unknown_code, depth_code)
     end
 
     def dispatch_builtin(code, index, given_argc, argc, unknown_code, type_code,
-                         zero_code, heap_code)
+                         zero_code, heap_code, depth_code)
       # ブロックを取るメソッドはブロック無しでは呼べない
       return vm_error(unknown_code) unless BUILTIN_PLAIN_METHODS.key?(code)
-      return vm_error(unknown_code) unless given_argc == argc
+      # **new だけ引数の数を突き合わせません。** クラスごとに違うので
+      # initialize の OP_ENTER に任せます
+      return vm_error(unknown_code) if code != METHOD_NEW && given_argc != argc
       return vm_error(type_code) unless receiver_type_ok?(code, read_reg_tag(index))
 
-      apply_method(code, index, type_code, zero_code, heap_code)
+      apply_method(code, index, given_argc, unknown_code, type_code, zero_code,
+                   heap_code, depth_code)
     end
 
     # メソッド番号からレシーバに要求される型を検査する
@@ -880,6 +1327,8 @@ module FaRuby
 
     def store_reg_into_global(sym_operand, src)
       type, addr, access, kind = device_entry(operand(sym_operand))
+      return copy_reg_into_slot(operand(src), ivar_addr(type)) if kind == SYMBOL_KIND_IVAR
+
       dev = device_memory(type)
       return vm_error(0x16) unless dev
       return copy_reg_into_slot(operand(src), addr) if kind == SYMBOL_KIND_GLOBAL
@@ -1287,7 +1736,8 @@ module FaRuby
     # 組み込みメソッドの本体
     #
     # 生成コードは実数を単精度で扱うため、実数の結果は write_float で丸める。
-    def apply_method(code, index, type_code, zero_code, heap_code)
+    def apply_method(code, index, argc, unknown_code, type_code, zero_code,
+                     heap_code, depth_code)
       case code
       when METHOD_NE    then send_ne(index)
       when METHOD_NOT   then write_bool(index, read_reg_tag(index) <= TT_FALSY_MAX)
@@ -1312,6 +1762,9 @@ module FaRuby
       when METHOD_KEYS   then send_hash_column(index, 0, heap_code)
       when METHOD_VALUES then send_hash_column(index, 1, heap_code)
       when METHOD_SLICE  then send_slice(index, type_code, heap_code)
+      when METHOD_NEW    then new_object(index, argc, unknown_code, type_code,
+                                         heap_code, depth_code)
+      when *PREDICATE_METHODS then blockless_predicate(code, index)
       else raise ArgumentError, "組み込みメソッドの本体がありません (#{code})"
       end
     end
@@ -1325,6 +1778,38 @@ module FaRuby
       return scan_string_characters(read_reg(index), nil).first if read_reg_tag(index) == TT_STRING
 
       array_length(read_reg(index))
+    end
+
+    # ブロック無しの述語 (`a.any?` / `a.all?` / `a.none?`)
+    #
+    # **`a.all?` は `a.all? { |x| x }` と同じ意味です。** 中身をそのまま
+    # 返すブロックを渡したものと見なし、**判定の規則はブロック付きと
+    # 同じ `PREDICATE_RULES`** を使います。
+    #
+    # **ハッシュは反復しません。** Ruby はブロック無しのとき `[鍵, 値]` の
+    # 配列を見るので、中身がどうであれ**常に真**です。組の数だけ真が
+    # 並んでいるのと同じことになります (`any?` は空でないか、`all?` は
+    # 常に真、`none?` は空か)。
+    def blockless_predicate(code, index)
+      kind = MemoryLayout::PREDICATE_FRAME_KINDS.fetch(code)
+      stop_on_true, stopped = MemoryLayout::PREDICATE_RULES.fetch(kind)
+
+      values =
+        if read_reg_tag(index) == TT_HASH
+          Array.new(array_length(hash_slots(index).first), true)
+        else
+          slot = read_reg(index)
+          Array.new(array_length(slot)) { |i| element_truthy?(slot, i) }
+        end
+
+      # 打ち切る値が 1 つでもあればその答え。無ければ尽きた側の答え
+      write_bool(index, values.include?(stop_on_true) ? stopped : !stopped)
+    end
+
+    # 配列の position 番目の要素が真か
+    def element_truthy?(slot, position)
+      addr = layout.array_element_addr(slot, position)
+      @em.read_u16(addr + SLOT_TYPE_OFFSET) > TT_FALSY_MAX
     end
 
     # R[a].empty?
@@ -1387,8 +1872,8 @@ module FaRuby
     #
     # which は 0 が鍵、1 が値。プールを使い切ったら止まる。
     def send_hash_column(index, which, heap_code)
-      slot = array_sp
-      return vm_error(heap_code) if slot >= layout.max_arrays
+      slot = allocate_slot
+      return vm_error(heap_code) unless slot
 
       source = hash_slots(index)[which]
       length = array_length(source)
@@ -1399,7 +1884,7 @@ module FaRuby
                             @em.read_s32(addr + SLOT_VALUE_OFFSET))
       end
       write_slot(index, TT_ARRAY, slot)
-      @em.write_u16(layout.array_sp_addr, slot + 1)
+      commit_slot(slot)
     end
 
     # R[a] << R[a+1] / R[a].push(R[a+1])
@@ -1434,8 +1919,9 @@ module FaRuby
       return write_slot(index, TT_NIL, TT_CANONICAL_VALUE.fetch(TT_NIL)) if count.negative?
       return vm_error(heap_code) if count > layout.max_array_len
 
-      slot = array_sp
-      return vm_error(heap_code) if slot >= layout.max_arrays
+      slot = allocate_slot
+
+      return vm_error(heap_code) unless slot
 
       step = ACCESS_WORDS.fetch(ref[:access], 1)
       step *= 16 unless STRING_DEVICE_TYPES.include?(ref[:type])
@@ -1447,7 +1933,7 @@ module FaRuby
                               layout.array_element_addr(slot, i))
       end
       write_slot(index, TT_ARRAY, slot)
-      @em.write_u16(layout.array_sp_addr, slot + 1)
+      commit_slot(slot)
     end
 
     # デバイス 1 つを値スロットへ読む (プールの要素へ読むために切り出した)
@@ -1508,12 +1994,23 @@ module FaRuby
     end
 
     # 命令形式に従ってオペランドを読む
+    #
+    # **b だけは `OP_EXT2` の旗を見ます** (生成スクリプトと同じ)。mruby は
+    # b が 255 を超えると前置命令を出すので、そのときだけ 2 バイト読みます。
+    # 読み終わったら旗を落とします
     def fetch_operands(sizes)
       names = %i[a b c]
-      sizes.each_with_index.to_h do |bytes, i|
-        [names[i], bytes == 1 ? fetch_byte : fetch_uint(bytes)]
+      values = sizes.each_with_index.to_h do |bytes, i|
+        width = bytes == 1 && i == 1 && ext2? ? 2 : bytes
+        [names[i], width == 1 ? fetch_byte : fetch_uint(width)]
       end
+      @em.write_u16(layout.ext2_addr, 0)
+      values
     end
+
+    def ext2? = @em.read_u16(layout.ext2_addr) != 0
+
+    def set_ext2 = @em.write_u16(layout.ext2_addr, 1)
 
     private
 

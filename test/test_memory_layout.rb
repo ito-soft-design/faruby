@@ -30,7 +30,9 @@ class TestMemoryLayout < Minitest::Test
     assert_equal Layout::VM_STATE_WORDS, l.reg_file_base
     assert_equal l.reg_file_base + 10 * SLOT_WORDS, l.frame_stack_base
     assert_equal l.frame_stack_base + l.max_frames * Layout::FRAME_WORDS, l.method_table_base
-    assert_equal l.method_table_base + l.max_methods, l.general_global_base
+    # メソッド表は クラス × 名前。0 行目はトップレベル (main)
+    assert_equal l.max_classes * l.max_methods, l.method_table_words
+    assert_equal l.method_table_base + l.method_table_words, l.general_global_base
 
     # 固定領域 (FM) は別のブロック
     assert_equal l.fixed_origin, l.irep_table_base
@@ -50,6 +52,23 @@ class TestMemoryLayout < Minitest::Test
   def test_instance_size_is_sum_of_regions
     l = Layout.default
     assert_equal l.instance_size, l.regions.sum { |_, _, _, words| words }
+  end
+
+  # 固定領域の一覧にも同じことを求める
+  #
+  # **一覧は表示だけのものですが、抜けていると領域があることに気づけません。**
+  # 文字列定数の行が長いあいだ落ちていて、`memmap` が 500 ワードを数え落とした
+  # まま通っていました (予備は合計から引いて出すので、行だけが消えます)。
+  def test_fixed_regions_do_not_overlap
+    l = Layout.default
+    l.fixed_regions.each_cons(2) do |(_, _, prev_to, _), (name, from, _, _)|
+      assert_equal prev_to + 1, from, "#{name} が前の領域と連続していない"
+    end
+  end
+
+  def test_fixed_instance_size_is_sum_of_fixed_regions
+    l = Layout.default
+    assert_equal l.fixed_instance_size, l.fixed_regions.sum { |_, _, _, words| words }
   end
 
   # === 値スロットの整列 ===
@@ -74,6 +93,53 @@ class TestMemoryLayout < Minitest::Test
       "配列プール" => l.array_pool_base }.each do |name, base|
       assert_equal 0, l.offset_of(base) % Layout::SLOT_WORDS, name
     end
+  end
+
+  # === GC の作業領域 ===
+  #
+  # **予備から取り、末尾に置きます。** VM 状態を広げると後ろの領域が全部
+  # ずれて 4 機種とも配置の作り直しになるためです (doc/gc.md)。
+
+  def test_gc_の作業領域はプールの後ろにある
+    l = Layout.default
+
+    assert_equal l.array_pool_base + l.array_pool_words, l.gc_work_base
+    assert_operator l.gc_work_base + Layout::GC_WORK_WORDS - 1, :<=, l.block_last_addr
+  end
+
+  # **末尾にあることが「既存のアドレスが動かない」の中身です。**
+  # 途中に入れると後ろの領域がずれます
+  def test_gc_の作業領域は予備の直前にある
+    names = Layout.default.regions.map(&:first)
+
+    assert_equal "GC作業領域", names[-2]
+    assert_match(/予備/, names[-1], "GC 作業領域の後ろが予備ではありません")
+  end
+
+  def test_gc_の作業ワードは重ならない
+    offsets = { "GC_SLOT" => Layout::GC_SLOT, "GC_FOUND" => Layout::GC_FOUND,
+                "GC_TAG" => Layout::GC_TAG, "GC_PINNED" => Layout::GC_PINNED,
+                "GC_CHANGED" => Layout::GC_CHANGED,
+                "GC_SAVED_Z6" => Layout::GC_SAVED_Z6,
+                "GC_SAVED_Z7" => Layout::GC_SAVED_Z7,
+                "GC_PASS" => Layout::GC_PASS, "GC_HEADER" => Layout::GC_HEADER,
+                "GC_ELEM" => Layout::GC_ELEM, "GC_LIMIT" => Layout::GC_LIMIT,
+                "GC_CURSOR" => Layout::GC_CURSOR }
+
+    assert_equal offsets.size, offsets.values.uniq.size, "作業ワードが重なっています"
+    offsets.each do |name, offset|
+      assert_operator offset, :<, Layout::GC_WORK_WORDS, name
+    end
+  end
+
+  # **印はスロットの見出しの予備に置きます。** +0 は要素数 (オブジェクトは
+  # クラス番号) なので、そこへ書くと中身が壊れます
+  def test_gc_の印は見出しの予備に収まる
+    [["SLOT_MARK", Layout::SLOT_MARK], ["SLOT_SCANNED", Layout::SLOT_SCANNED]].each do |name, offset|
+      assert_operator offset, :>, Layout::ARRAY_LENGTH, "#{name} が要素数を潰します"
+      assert_operator offset, :<, Layout::ARRAY_HEADER_WORDS, "#{name} が見出しの外です"
+    end
+    refute_equal Layout::SLOT_MARK, Layout::SLOT_SCANNED
   end
 
   def test_every_clock_slot_starts_on_a_slot_boundary
@@ -392,5 +458,52 @@ class TestMemoryLayout < Minitest::Test
     error = assert_raises(FaRuby::LayoutError) { build(max_bytecode: 70_000) }
 
     assert_match(/16 ビット/, error.message)
+  end
+  # VM 状態のオフセットが重ならないこと
+  #
+  # **実機で 1 日潰しました。** `OFFSET_INIT_METHOD_ID` を 27 に置いたところ、
+  # Z の退避が 21 から **9 ワード** (Z1-Z9) なので 21-29 が埋まっていて、
+  # 毎スキャン Z7 が上書きしていました。`new` が `initialize` を呼ばなくなり、
+  # 実機だけ ERROR=3 で止まりました。
+  #
+  # **幅のあるものを数え落とさないための表です。** 新しいオフセットを足す人は
+  # ここに幅を書くことになり、重なれば落ちます。
+  WIDTHS = {
+    OFFSET_STEP_COUNT: 2,      # 32 ビット
+    OFFSET_TEMP32: 2,
+    OFFSET_TEMP32_B: 2,
+    OFFSET_Z_SAVE: Layout::Z_SAVE_WORDS,
+    OFFSET_TICKS: 2,
+    # **`STR_TEMP` は 1 ワードです。** 「文字列の作業用 4 ワード」は
+    # STR_INDEX / STR_FLAG / STR_TEMP / STR_LIMIT の 4 つを指す言い方で、
+    # 1 つが 4 ワードという意味ではありません (このテストで気づきました)
+    OFFSET_CLOCK_10MS: SLOT_WORDS,
+    OFFSET_CLOCK_100MS: SLOT_WORDS,
+    OFFSET_CLOCK_1S: SLOT_WORDS,
+  }.freeze
+
+  def test_the_vm_state_offsets_do_not_overlap
+    taken = {}
+    Layout.constants.grep(/\AOFFSET_/).sort.each do |name|
+      start = Layout.const_get(name)
+      WIDTHS.fetch(name, 1).times do |i|
+        word = start + i
+        previous = taken[word]
+        refute previous,
+               "VM 状態の +#{word} が #{previous} と #{name} で重なっています " \
+               "(**幅のあるものを数え落としていませんか。** WIDTHS を見てください)"
+        taken[word] = name
+      end
+    end
+  end
+
+  # 全部が VM 状態領域に収まること
+  def test_every_offset_fits_in_the_vm_state_area
+    Layout.constants.grep(/\AOFFSET_/).each do |name|
+      last = Layout.const_get(name) + WIDTHS.fetch(name, 1) - 1
+
+      assert_operator last, :<, Layout::VM_STATE_WORDS,
+                      "#{name} が VM 状態領域 (#{Layout::VM_STATE_WORDS} ワード) を超えています"
+    end
   end
 end

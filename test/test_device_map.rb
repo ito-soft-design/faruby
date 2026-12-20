@@ -379,6 +379,43 @@ class TestDeviceMapFile < Minitest::Test
     end
   end
 
+  # **`ref` はオブジェクトに渡せるデバイスになること**
+  #
+  # `map` の名前を読むと中身が返りますが、`ref` の名前は渡せる値 (ハンドル) に
+  # なります。中身は幅 1 の範囲と同じで、**インスタンス変数はオブジェクトごとに
+  # 別**なので、同じクラスの 2 台が別のデバイスを叩けます。
+  def test_a_table_can_declare_a_device_to_hand_over
+    table = <<~'RUBY'
+      FaRuby.devices do
+        ref "cyl1_out", "Y2"
+        ref "cyl2_out", "Y7"
+        map "run_btn",  "M1000"
+      end
+    RUBY
+    with_program("# devices: line.devices.rb\n", table) do |path|
+      map = FaRuby::DeviceMap.for_program(path)
+
+      assert_equal ["Y2", 1], map.mapping["cyl1_out"]
+      assert_equal ["Y7", 1], map.mapping["cyl2_out"], "連番でなくてよい"
+      assert_equal "M1000", map.mapping["run_btn"], "map は中身のまま"
+    end
+  end
+
+  # `ref` も `map` と同じ検査に乗る (名前の重なりを見逃さない)
+  def test_ref_is_checked_like_map
+    table = <<~'RUBY'
+      FaRuby.devices do
+        ref "cyl1_out", "Y2"
+        map "cyl1_out", "Y3"
+      end
+    RUBY
+    with_program("# devices: line.devices.rb\n", table) do |path|
+      error = assert_raises(FaRuby::CodegenError) { FaRuby::DeviceMap.for_program(path) }
+
+      assert_includes error.message, "cyl1_out が 2 度出ています"
+    end
+  end
+
   # 表を通らない直書きを知らせる指示も表に書く (設定を 2 箇所に分けない)
   def test_the_table_asks_for_the_warning
     table = <<~RUBY

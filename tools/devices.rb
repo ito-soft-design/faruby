@@ -25,6 +25,9 @@ require_relative "memory_layout"
 require_relative "vm_constants"
 
 module FaRuby
+  # 生成コードを組み立てられない
+  class GeneratorError < StandardError; end
+
   # インデックスレジスタの退避・復元
   #
   # **Z はラダーと共有する資源です。** faRuby が作業用に書き換えるので、
@@ -393,12 +396,31 @@ module FaRuby
     #
     # **同じスロットを 2 度指すときは行を出しません** (key で覚えます)。
     # 命令 1 つの中で R[a] を何度も触るため、毎回 Z を組み直すと無駄が出ます。
+    #
+    # **覚えた行がどの枝の中だったかも覚えます。** 別の枝から使おうとすると
+    # 止めます。載せる行を通らずに Z を読むことになり、生成コードは通って
+    # しまうので実機で初めて分かります (OP_SEND のクラスの行がそうでした)。
     def slot_ref(key, index_expr, base_expr, z: nil, device: layout.device_name, device_base: 0)
-      return @slot_cache[key] if @slot_cache.key?(key)
+      if (cached = @slot_cache[key])
+        slot, path = cached
+        return slot if branch_reachable?(path)
+
+        raise GeneratorError,
+              "#{key.inspect} のアドレスを載せた行は別の枝の中にあります。" \
+              "枝に入る前に載せてください (載せた枝 #{path.inspect} / " \
+              "いまの枝 #{@emitter.block_path.inspect})"
+      end
 
       z ||= key == [:reg, :a] ? Z_PRIMARY : Z_SECONDARY
       @emitter.line "Z#{z} = #{words_of(index_expr)} + #{base_expr}"
-      @slot_cache[key] = build_slot(z, device, device_base)
+      @slot_cache[key] = [build_slot(z, device, device_base), @emitter.block_path]
+      @slot_cache[key].first
+    end
+
+    # 覚えた枝がいまの枝から見て手前にあるか (道筋の前方一致)
+    def branch_reachable?(path)
+      now = @emitter.block_path
+      path.each_with_index.all? { |id, i| now[i] == id }
     end
 
     # 添字をワード単位に直す
@@ -512,20 +534,23 @@ module FaRuby
 
     attr_reader :layout
 
-    def initialize(layout, emitter = nil, labels = {}, retain_fixed: false)
+    def initialize(layout, emitter = nil, labels = {}, retained_devices: [])
       @layout = layout
       @emitter = emitter
       @labels = labels
-      @retain_fixed = retain_fixed
+      @retained_devices = retained_devices
       register_arrays
     end
 
-    # 固定領域のラベルを保持クラスにするか
+    # ラベルを保持クラスにするデバイスの頭文字
     #
-    # **iQ-R は ZR がラッチデバイスです。** そこに割り付けたラベルを
-    # `VAR_GLOBAL` にすると変換が通りません。GX Works2 にはこの検査が
-    # ありませんでした。
-    attr_reader :retain_fixed
+    # **ラッチした領域に割り付けたラベルは `VAR_GLOBAL` だと変換が
+    # 通りません** (GX Works3。GX Works2 にはこの検査がありませんでした)。
+    #
+    # iQ-R は可変領域 (D) も固定領域 (ZR) もラッチにしてあります
+    # (PLC パラメータの保存領域設定)。**特殊リレー (SM) は入りません** —
+    # ラッチの範囲ではなく、システムが持つデバイスです。
+    attr_reader :retained_devices
 
     # 配ったラベルの定義。**生成コードと 1 つの出どころから出ます**
     #
@@ -645,7 +670,44 @@ module FaRuby
         raise ArgumentError, "この機種は 1 インスタンスだけです (instances: #{layout.instances})"
       end
 
+      check_signed_word!
+      check_spare_word!
       yield
+    end
+
+    # 固定領域が符号付き INT に収まるか
+    #
+    # **三菱のワードは符号付きです** (-32768〜32767)。固定領域のアドレスは
+    # ラベル配列の添字とインデックスレジスタ Z に載るので、32767 を超えると
+    # 負に回り込みます。**1 バンク (32768 ワード) ちょうどまでなら、最後の
+    # アドレスが 32767 なので収まります** (doc/melsec.md)。
+    def check_signed_word!
+      return if layout.fixed_last_addr <= WORD_MAX
+
+      raise ArgumentError,
+            "固定領域が符号付き INT を超えます " \
+            "(先頭から #{layout.fixed_last_addr} ワード目 > #{WORD_MAX})。" \
+            "**三菱のワードは符号付きです** — 1 インスタンスを #{WORD_MAX + 1} " \
+            "ワード以内にしてください"
+    end
+
+    # 符号付き 16 ビットの上限
+    WORD_MAX = 32_767
+
+    # 配列の後ろに 1 語空いているか
+    #
+    # **GX Works2 は添字付きのアクセスを「先頭 + 要素数」を基準に組み立てます。**
+    # 配列がデバイスの端で終わると、その基準が実在しないデバイスを指して
+    # OPERATION ERROR になります (実機で確認)。中身の分だけ宣言しているので、
+    # 切り上げの余りがそのまま逃げ場になります。
+    def check_spare_word!
+      return if layout.fixed_origin + layout.fixed_content_size <= WORD_MAX
+
+      raise ArgumentError,
+            "固定領域の後ろに 1 語も残りません " \
+            "(配列の次が #{layout.fixed_origin + layout.fixed_content_size} > #{WORD_MAX})。" \
+            "**GX Works2 は配列の「先頭 + 要素数」を基準に添字を組み立てます** — " \
+            "中身を #{WORD_MAX} ワード以内にしてください"
     end
 
     # レジスタファイルを 0 で埋める
@@ -943,7 +1005,8 @@ module FaRuby
 
     # ラベルの区分。**ラッチデバイスに割り付けたものは保持クラス**です
     def label_class(label)
-      retain_fixed && label.device.start_with?(fixed_device) ? "VAR_GLOBAL_RETAIN" : "VAR_GLOBAL"
+      retained = retained_devices.any? { |name| label.device.start_with?(name) }
+      retained ? "VAR_GLOBAL_RETAIN" : "VAR_GLOBAL"
     end
 
     # 先頭デバイスを手で設定するラベル。名前 => デバイス
@@ -1130,7 +1193,14 @@ module FaRuby
     # (タグ 1 + 値 2 + 予備 1) で、MELSEC の構造体は詰め物が入りません。
     def register_arrays
       slots = layout.instance_size / VmConstants::SLOT_WORDS
-      fixed_slots = layout.fixed_instance_size / VmConstants::SLOT_WORDS
+      # **固定領域の配列は中身の分だけ宣言します。** パディングまで入れて
+      # ZR の端ぴったり (ZR0-ZR32767) にすると、GX Works2 が添字付きの
+      # アクセスを「先頭 + 要素数」を基準にした形に組み立てるため、実在
+      # しない ZR32768 を指して OPERATION ERROR になります。8K の配置では
+      # 配列 8,000 語に対しファイルレジスタが 8,192 点あり、基準の ZR8000
+      # が実在していたので表に出ませんでした (実機で確認)
+      fixed_words = layout.fixed_content_size
+      fixed_slots = fixed_words / VmConstants::SLOT_WORDS
       variable = "#{layout.device_name}#{layout.origin}"
       fixed = "#{fixed_device}#{layout.fixed_origin}"
 
@@ -1141,7 +1211,7 @@ module FaRuby
       remember(FIXED_SLOTF, array_of(SLOT_FLOAT_TYPE, fixed_slots), fixed, "同じ場所を実数で")
       remember(FIXED_SLOTW, array_of(SLOT_WORD_TYPE, fixed_slots), fixed,
                "同じ場所を 16 ビット 2 つで")
-      remember(FIXED_WORD, array_of("INT", layout.fixed_instance_size), fixed, "バイトコードと表")
+      remember(FIXED_WORD, array_of("INT", fixed_words), fixed, "バイトコードと表")
       remember(Z_SAVE, array_of("INT", 9),
                "#{layout.device_name}#{layout.z_save_addr(1)}", "Z の退避先")
       noop_statement

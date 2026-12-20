@@ -306,12 +306,15 @@ module FaRuby
     # 行うので、デバイス層に持たせると 1 ファイルぶんしか集まりません。
     # 方言は 1 回の生成で 1 つなので、ここが全体の受け皿になります。
     def devices_for(layout, emitter)
-      MelsecDevices.new(layout, emitter, labels, retain_fixed: retain_fixed_labels?)
+      MelsecDevices.new(layout, emitter, labels,
+                        retained_devices: retained_devices(layout))
     end
 
-    # **ラッチデバイスに割り付けたラベルは保持クラスにします。** GX Works2 は
-    # 見ませんが、GX Works3 は `VAR_GLOBAL` だと変換を通しません。
-    def retain_fixed_labels? = false
+    # ラベルを保持クラスにするデバイス
+    #
+    # **GX Works2 は見ません。** ラッチした領域のラベルを `VAR_GLOBAL` に
+    # しても変換が通るので、Q では分ける必要がありません。
+    def retained_devices(_layout) = []
 
     def labels = @labels ||= {}
 
@@ -334,7 +337,7 @@ module FaRuby
     # 配列・ハッシュ・文字列は段階 2 以降です。外した命令は「未知のオペコード」で
     # 止まるので、使ったプログラムが静かに壊れることはありません。
     STAGE1 = %i[
-      OP_NOP OP_MOVE OP_LOADL OP_LOADI OP_LOADINEG OP_LOADI__1
+      OP_NOP OP_EXT2 OP_MOVE OP_LOADL OP_LOADI OP_LOADINEG OP_LOADI__1
       OP_LOADI_0 OP_LOADI_1 OP_LOADI_2 OP_LOADI_3 OP_LOADI_4 OP_LOADI_5
       OP_LOADI_6 OP_LOADI_7 OP_LOADI16 OP_LOADI32
       OP_LOADNIL OP_LOADSELF OP_LOADT OP_LOADF
@@ -352,9 +355,14 @@ module FaRuby
     #
     # `OP_TCLASS` と `OP_LOADSYM` と `OP_DEF` は `def` の出力に混ざります。
     # `OP_GETUPVAR` / `OP_SETUPVAR` はブロックの外側の変数を触ります。
+    # `OP_GETCV` / `OP_SETCV` はクラス変数です。**クラスが無いと意味が
+    # 無い**のでここに置きます。中身は持たず `OP_GETGV` / `OP_SETGV` の
+    # 枝へ落ちるだけです (`OP_GETIV` と同じ形)。
     STAGE2 = %i[
       OP_SSEND OP_SSENDB OP_SEND OP_SENDB OP_ENTER OP_BREAK
       OP_BLOCK OP_METHOD OP_DEF OP_TCLASS OP_LOADSYM
+      OP_CLASS OP_GETCONST OP_EXEC
+      OP_GETCV OP_SETCV
       OP_GETUPVAR OP_SETUPVAR
     ].freeze
 
@@ -454,6 +462,11 @@ module FaRuby
     def opens_block?(code) = code.end_with?("THEN") || code.end_with?("DO") || code == "ELSE"
     def closes_block?(code) = code.start_with?("ELSIF", "END_") || code == "ELSE"
 
+    # ラベルの手順に出す固定領域の配列の型 (配置を変えても古くならないように)
+    def fixed_word_type(devices)
+      "ARRAY [0..#{devices.layout.fixed_instance_size - 1}] OF INT"
+    end
+
     def label_document(devices)
       structures = devices.structure_definitions.map { |name, members|
         rows = members.map { |member, type| "| #{member} | #{devices.japanese_type(type)} |" }
@@ -475,6 +488,12 @@ module FaRuby
         **3 は取り込むたびに毎回です。** 取り込みで先頭デバイスが消えます
         (実機で確認済み)。ラベルを 1 つ足しただけでも、6 つを設定し直す
         ことになります。
+
+        **配列は中身の分だけ宣言してあります。** `#{devices.class::FIXED_WORD}` は
+        `#{fixed_word_type(devices)}` で、ファイルレジスタより小さいのは意図した
+        とおりです。GX Works2 は添字付きのアクセスを**「先頭 + 要素数」を基準に**
+        組み立てるので、端まで宣言すると基準が実在せず OPERATION ERROR になります
+        (実機で確認)。CSV のまま取り込んでください。
 
         ## 構造体の配列に先頭デバイスを設定する
 
@@ -512,8 +531,12 @@ module FaRuby
     def model = "iQ-R"
     def name = "ST (GX Works3)"
 
-    # **ZR はラッチデバイスです** (実機で確認済み)
-    def retain_fixed_labels? = true
+    # **可変領域 (D) も固定領域 (ZR) もラッチです** (実機で確認済み)。
+    #
+    # PLC パラメータの保存領域設定で D をラッチにしたので、そこに割り付けた
+    # ラベルも保持クラスでないと変換が通りません。**特殊リレー (SM) は
+    # 入れません** — ラッチの範囲ではなく、システムが持つデバイスです。
+    def retained_devices(layout) = [layout.device_name, layout.fixed_device_name]
 
     # GX Works3 は列が増え、並びも違います
     def label_columns

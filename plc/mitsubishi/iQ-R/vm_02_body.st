@@ -42,20 +42,23 @@
 (*   VMCURPOOL = 実行中の irep の定数プール先頭 *)
 (*   VMCURSYMBOLS = 実行中の irep のシンボル表先頭 *)
 (*   VMARRAYSP = ARRAY_SP (次に渡す配列スロット。返さないので減らない) *)
-(*   +72~ = レジスタスタック (値スロット 4ワード/レジスタ) *)
-(*   +392~ = 呼び出しスタック (10ワード/段) *)
-(*   +552~ = メソッド表 (1ワード/メソッド) *)
-(*   +616~ = 汎用グローバル変数 (値スロット 4ワード/変数) *)
-(*   +1816~ = 配列プール (52ワード/スロット: 要素数 + 予備 + 要素12個) *)
+(*   +76~ = レジスタスタック (値スロット 4ワード/レジスタ) *)
+(*   +396~ = 呼び出しスタック (10ワード/段) *)
+(*   +556~ = メソッド表 (クラス 8 × 名前 32) *)
+(*   +812~ = 汎用グローバル変数 (値スロット 4ワード/変数) *)
+(*   +2012~ = 配列プール (52ワード/スロット: 要素数 + 予備 + 要素12個) *)
+(*          見出しの +1 が回収の印 (0 = 未到達、それ以外は到達したときの型タグ) *)
+(*   +3676~ = GC 作業領域 (12ワード。空き表を使い切ったときだけ走る) *)
+(*          +11 が空き表のしおり (32 以上 = 空き表は空) *)
 (* *)
 (* 実行中に変わらないものは ZR のバンク 0 (ZR0 から) に置く。 *)
 (* **基点をリテラルで書いて相対で指すので、バンクの切り替えは要らない。** *)
 (* ホストも同じアドレスで書くため食い違わない (memory.fixed_bank)。 *)
-(* インスタンス0のブロックは ZR0-ZR7999: *)
+(* インスタンス0のブロックは ZR0-ZR32767: *)
 (*   ZR0~ = IREPテーブル (8ワード/irep) *)
-(*   ZR128~ = バイトコード (1バイト/1ワード) *)
-(*   ZR5628~ = 定数プール (値スロット 4ワード/エントリ) *)
-(*   ZR6228~ = シンボル表 (4ワード/エントリ) *)
+(*   ZR3072~ = バイトコード (1バイト/1ワード) *)
+(*   ZR23072~ = 定数プール (値スロット 4ワード/エントリ) *)
+(*   ZR24672~ = シンボル表 (4ワード/エントリ) *)
 (* *)
 (* バイトコード・定数プール・シンボル表は全 irep で 1 つの領域を分け合う。 *)
 (* irep ごとの位置は IREP テーブルにあり、切り替え時に VM 状態へ写す。 *)
@@ -145,6 +148,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
     VMCURRENTOPCODE := 22;
   END_IF;
 
+  (* OP_GETCV: R[a] = @@名前 (OP_GETGV の枝へ) *)
+  IF VMCURRENTOPCODE = 27 THEN
+    VMCURRENTOPCODE := 21;
+  END_IF;
+
+  (* OP_SETCV: @@名前 = R[a] (OP_SETGV の枝へ) *)
+  IF VMCURRENTOPCODE = 28 THEN
+    VMCURRENTOPCODE := 22;
+  END_IF;
+
   (* OP_SSEND: self をレシーバ位置に置いて OP_SEND へ *)
   IF VMCURRENTOPCODE = 45 THEN
     (* オペランド a を覗く。枝の中で読み直すので PC は進めない *)
@@ -165,18 +178,26 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
     VMCURRENTOPCODE := 48;
   END_IF;
 
-  IF VMCURRENTOPCODE <= 7 THEN
-    (* オペコード 0x00 - 0x07 *)
+  IF VMCURRENTOPCODE <= 8 THEN
+    (* オペコード 0x00 - 0x08 *)
     IF VMCURRENTOPCODE = 0 THEN
       (* OP_NOP (Z): 何もしない *)
+      VMEXT2 := 0;
 
-      VMDISPATCH := 0;
     ELSIF VMCURRENTOPCODE = 1 THEN
       (* OP_MOVE (BB): R[a] = R[b] *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDB].SLNUM;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDB].SLTAG;
 
@@ -186,6 +207,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMFSLOT[(VMCURPOOL) / 4 + VMOPERANDB].SLNUM;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := VMFSLOT[(VMCURPOOL) / 4 + VMOPERANDB].SLTAG;
 
@@ -195,6 +224,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMOPERANDB);
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -204,6 +241,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0 - INT_TO_DINT(VMOPERANDB);
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -211,6 +256,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADI__1 (B): R[a] = -1 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := -1;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -218,6 +264,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADI_0 (B): R[a] = 0 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -225,7 +272,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADI_1 (B): R[a] = 1 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
+
+    ELSIF VMCURRENTOPCODE = 8 THEN
+      (* OP_LOADI_2 (B): R[a] = 2 *)
+      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      VMEXT2 := 0;
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 2;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
     ELSE
@@ -235,19 +291,13 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       EXIT;
 
     END_IF;
-  ELSIF VMCURRENTOPCODE <= 15 THEN
-    (* オペコード 0x08 - 0x0F *)
-    IF VMCURRENTOPCODE = 8 THEN
-      (* OP_LOADI_2 (B): R[a] = 2 *)
-      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
-      VMPC := VMPC + 1;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 2;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
-
-    ELSIF VMCURRENTOPCODE = 9 THEN
+  ELSIF VMCURRENTOPCODE <= 17 THEN
+    (* オペコード 0x09 - 0x11 *)
+    IF VMCURRENTOPCODE = 9 THEN
       (* OP_LOADI_3 (B): R[a] = 3 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 3;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -255,6 +305,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADI_4 (B): R[a] = 4 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 4;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -262,6 +313,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADI_5 (B): R[a] = 5 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 5;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -269,6 +321,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADI_6 (B): R[a] = 6 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 6;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -276,6 +329,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADI_7 (B): R[a] = 7 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 7;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
@@ -289,6 +343,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       Z4 := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := Z3 * 256 + Z4;
+      VMEXT2 := 0;
       (* 16ビット値を符号拡張して32ビットスクラッチに置く *)
       VMTEMP32L := INT_TO_DINT(VMOPERANDB);
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMTEMP32L;
@@ -310,6 +365,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       Z4 := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDC := Z3 * 256 + Z4;
+      VMEXT2 := 0;
       (* 上位 * 65536 は16ビット演算になり桁上がりが落ちるため、 *)
       (* 下位/上位ワードを並べて32ビットとして読む *)
       VMTEMP32 := VMOPERANDC;
@@ -317,21 +373,20 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMTEMP32L;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
 
-    ELSE
-      (* 未知のオペコード: エラー *)
-      VMSTATUS := 3;
-      VMERROR := VMCURRENTOPCODE;
-      EXIT;
-
-    END_IF;
-  ELSIF VMCURRENTOPCODE <= 25 THEN
-    (* オペコード 0x10 - 0x19 *)
-    IF VMCURRENTOPCODE = 16 THEN
+    ELSIF VMCURRENTOPCODE = 16 THEN
       (* OP_LOADSYM (BB): R[a] = symbols[b] (シンボル) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       (* シンボル表参照 (4ワード/エントリ) *)
       Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
       Z5 := ZR0Z3;   (* メソッド番号 *)
@@ -354,13 +409,24 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADNIL (B): R[a] = nil *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 1;
 
-    ELSIF VMCURRENTOPCODE = 18 THEN
+    ELSE
+      (* 未知のオペコード: エラー *)
+      VMSTATUS := 3;
+      VMERROR := VMCURRENTOPCODE;
+      EXIT;
+
+    END_IF;
+  ELSIF VMCURRENTOPCODE <= 28 THEN
+    (* オペコード 0x12 - 0x1C *)
+    IF VMCURRENTOPCODE = 18 THEN
       (* OP_LOADSELF (B): R[a] = self (main) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 10;
 
@@ -368,6 +434,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADT (B): R[a] = true *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
 
@@ -375,6 +442,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LOADF (B): R[a] = false *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 2;
 
@@ -384,6 +452,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       (* シンボル表参照 (4ワード/エントリ) *)
       Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
       Z4 := Z3 + 1;
@@ -684,6 +760,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         Z3 := Z6;
         VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[(Z3 - 4000) / 4].SLNUM;
         VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := VMSLOT[(Z3 - 4000) / 4].SLTAG;
+      ELSIF Z1 = 7 THEN
+        (* インスタンス変数はレシーバの中。self のスロットの Z5 番目 *)
+        Z3 := (VMSLOTW[VMREGSLOT + 0].SLW0 - 1) * 52 + 6012 + 4;
+        Z3 := Z3 + Z5 * 4;
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[(Z3 - 4000) / 4].SLNUM;
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := VMSLOT[(Z3 - 4000) / 4].SLTAG;
       ELSIF Z1 = 1 THEN
         (* デバイス族。読み書きせず参照値を作る ($DM[i] の $DM の部分) *)
         VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 := Z6;   (* ベースアドレス *)
@@ -711,13 +793,203 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           VMERROR := 10;
           EXIT;
         END_IF;
-        (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+        (* プールの空きスロットを決める *)
         IF VMARRAYSP >= 32 THEN
-          VMSTATUS := 3;
-          VMERROR := 10;
-          EXIT;
+          (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+          (* 空き表から配る。32 なら尽きた印 *)
+          VMW3677 := 32;
+          (* アドレスを載せる Z を 1 本借りる *)
+          VMW3681 := Z6;
+          (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+          IF VMW3687 < 32 THEN
+            FOR VMW3676 := VMW3687 TO 31 DO
+              (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+              Z6 := VMW3676 * 52 + 6012;
+              (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+              IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                VMW3677 := VMW3676;
+              END_IF;
+            END_FOR;
+          END_IF;
+          (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+          VMW3687 := VMW3677 + 1;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          IF VMW3677 >= 32 THEN
+            (* 空き表も尽きた。**ここで初めて走査する** *)
+            (* --- 回収 (使い切ったときだけ走る) --- *)
+            (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+            VMW3681 := Z6;
+            VMW3682 := Z7;
+            (* 印と走査済みを消す *)
+            FOR VMW3676 := 0 TO 31 DO
+              Z6 := VMW3676 * 52 + 6012;
+              D1Z6 := 0;
+              D2Z6 := 0;
+            END_FOR;
+            (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+            (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+            FOR VMW3676 := 0 TO 379 DO
+              IF VMW3676 < 80 THEN
+                Z7 := VMW3676 * 4 + 4076;
+              ELSE
+                Z7 := (VMW3676 - 80) * 4 + 4812;
+              END_IF;
+              VMW3678 := D0Z7;
+              IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                IF VMW3678 = 9 THEN
+                  (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                  (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                  Z6 := (D1Z7) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                  Z6 := (D2Z7) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                ELSIF VMW3678 = 10 THEN
+                  (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                  IF D1Z7 > 0 THEN
+                    Z6 := (D1Z7 - 1) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 10;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                ELSE
+                  (* 文字列と配列。値がそのままスロット番号 *)
+                  Z6 := (D1Z7) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := VMW3678;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+              END_IF;
+            END_FOR;
+            (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+            (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+            IF VMW3679 > 0 THEN
+              Z6 := (VMW3679 - 1) * 52 + 6012;
+              IF D1Z6 = 0 THEN
+                D1Z6 := 8;
+                VMW3680 := 1;
+              END_IF;
+            END_IF;
+            (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+            (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+            (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+            (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+            (* ルート走査で印が付いているので 1 周は回す *)
+            VMW3680 := 1;
+            FOR VMW3683 := 0 TO 31 DO
+              IF VMW3680 <> 0 THEN
+                VMW3680 := 0;
+                FOR VMW3676 := 0 TO 31 DO
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                  VMW3684 := Z6;
+                  VMW3678 := D1Z6;
+                  IF VMW3678 <> 0 THEN
+                    IF D2Z6 = 0 THEN
+                      D2Z6 := 1;
+                      (* 文字列の中身はバイト列。辿らない *)
+                      IF VMW3678 <> 7 THEN
+                        IF VMW3678 = 10 THEN
+                          (* インスタンス変数は容量いっぱい使う *)
+                          VMW3686 := 12;
+                        ELSE
+                          (* 配列は要素数まで *)
+                          VMW3686 := D0Z6;
+                        END_IF;
+                        (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                        (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                        (* プールの外へ印を書きに行くことがある *)
+                        (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                        IF VMW3686 > 0 THEN
+                          VMW3686 := VMW3686 - 1;
+                          (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                          FOR VMW3685 := 0 TO VMW3686 DO
+                            Z7 := VMW3684 + 4 + VMW3685 * 4;
+                            VMW3678 := D0Z7;
+                            IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                              IF VMW3678 = 9 THEN
+                                (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                Z6 := (D1Z7) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 8;
+                                  VMW3680 := 1;
+                                END_IF;
+                                Z6 := (D2Z7) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 8;
+                                  VMW3680 := 1;
+                                END_IF;
+                              ELSIF VMW3678 = 10 THEN
+                                (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                IF D1Z7 > 0 THEN
+                                  Z6 := (D1Z7 - 1) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 10;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                END_IF;
+                              ELSE
+                                (* 文字列と配列。値がそのままスロット番号 *)
+                                Z6 := (D1Z7) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := VMW3678;
+                                  VMW3680 := 1;
+                                END_IF;
+                              END_IF;
+                            END_IF;
+                          END_FOR;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_FOR;
+              END_IF;
+            END_FOR;
+            (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+            VMW3687 := 0;
+            (* 借りた Z を返す *)
+            Z6 := VMW3681;
+            Z7 := VMW3682;
+            (* 空き表から配る。32 なら尽きた印 *)
+            VMW3677 := 32;
+            (* アドレスを載せる Z を 1 本借りる *)
+            VMW3681 := Z6;
+            (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+            IF VMW3687 < 32 THEN
+              FOR VMW3676 := VMW3687 TO 31 DO
+                (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                Z6 := VMW3676 * 52 + 6012;
+                (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                  VMW3677 := VMW3676;
+                END_IF;
+              END_FOR;
+            END_IF;
+            (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+            VMW3687 := VMW3677 + 1;
+            (* 借りた Z を返す *)
+            Z6 := VMW3681;
+            IF VMW3677 >= 32 THEN
+              (* 全スロットが生きている。回収しても足りない *)
+              VMSTATUS := 3;
+              VMERROR := 10;
+              EXIT;
+            END_IF;
+          END_IF;
+        ELSE
+          (* まだ順に渡せる *)
+          VMW3677 := VMARRAYSP;
         END_IF;
-        Z3 := VMARRAYSP * 52 + 5816;
+        Z3 := VMW3677 * 52 + 6012;
         D0Z3 := VMSTRTEMP;
         (* ワード単位で写す。並びが同じなので詰め替えは要らない *)
         VMSTRLIMIT := VMSTRTEMP + 1;
@@ -758,9 +1030,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           Z7 := VMDISPATCH;
           D0Z4 := Z7 * 256;
         END_IF;
-        VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
         VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 7;
-        VMARRAYSP := VMARRAYSP + 1;
+        (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+        IF VMW3677 = VMARRAYSP THEN
+          VMARRAYSP := VMARRAYSP + 1;
+        END_IF;
       END_IF;
 
     ELSIF VMCURRENTOPCODE = 22 THEN
@@ -769,6 +1044,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       (* シンボル表参照 (4ワード/エントリ) *)
       Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
       Z4 := Z3 + 1;
@@ -782,6 +1065,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       IF Z1 = 5 THEN
         (* 汎用グローバルは値スロット。型タグごと写す *)
         Z3 := Z6;
+        VMSLOT[(Z3 - 4000) / 4].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
+        VMSLOT[(Z3 - 4000) / 4].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
+      ELSIF Z1 = 7 THEN
+        (* インスタンス変数はレシーバの中。self のスロットの Z5 番目 *)
+        Z3 := (VMSLOTW[VMREGSLOT + 0].SLW0 - 1) * 52 + 6012 + 4;
+        Z3 := Z3 + Z5 * 4;
         VMSLOT[(Z3 - 4000) / 4].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
         VMSLOT[(Z3 - 4000) / 4].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
       ELSIF Z1 = 1 THEN
@@ -802,7 +1091,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         Z7 := Z8 / 16;
         (* 文字列スロットの見出し *)
         Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-        Z4 := Z4 * 52 + 5816;
+        Z4 := Z4 * 52 + 6012;
         VMTEMP32BL := INT_TO_DINT(D0Z4);   (* バイト数 *)
         (* 書く長さと埋めるバイトを決める *)
         IF Z7 = 0 THEN
@@ -929,7 +1218,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         END_IF;
         (* スロットの見出しと書き先の先頭。どちらもループの中で動かさない *)
         Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-        Z4 := Z4 * 52 + 5816;
+        Z4 := Z4 * 52 + 6012;
         VMSTRTEMP := Z6;   (* 書き先の先頭 *)
         VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
         (* 数値でない要素があった印。FOR を出てから判定する *)
@@ -940,10 +1229,8 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           FOR VMSTRINDEX := 0 TO Z7 DO
             Z3 := VMSTRINDEX * 4 + Z4 + 4;
             VMSTRCOUNT := 0;
-            IF VMSLOT[(Z3 - 4000) / 4].SLTAG >= 4 THEN
-              IF VMSLOT[(Z3 - 4000) / 4].SLTAG <= 5 THEN
-                VMSTRCOUNT := 1;
-              END_IF;
+            IF (VMSLOT[(Z3 - 4000) / 4].SLTAG >= 4) AND (VMSLOT[(Z3 - 4000) / 4].SLTAG <= 5) THEN
+              VMSTRCOUNT := 1;
             END_IF;
             IF VMSTRCOUNT = 0 THEN
               VMSTRFLAG := 1;
@@ -1378,22 +1665,89 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       EXIT;
 
     END_IF;
-  ELSIF VMCURRENTOPCODE <= 38 THEN
-    (* オペコード 0x1A - 0x26 *)
-    IF VMCURRENTOPCODE = 30 THEN
-      (* OP_SETCONST (BB): FARUBY_ の設定なら VM 状態へ書く *)
+  ELSIF VMCURRENTOPCODE <= 39 THEN
+    (* オペコード 0x1D - 0x27 *)
+    IF VMCURRENTOPCODE = 29 THEN
+      (* OP_GETCONST (BB): R[a] = 定数 symbols[b] (クラス名か利用者の定数) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
+      (* シンボル表参照 (4ワード/エントリ) *)
       Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
-      Z4 := Z3 + 3;
-      Z5 := ZR0Z4;   (* シンボル種別 *)
-      IF Z5 = 3 THEN
-        Z6 := ZR0Z3;   (* 設定番号 *)
-        IF Z6 = 1 THEN
+      Z4 := Z3 + 1;
+      Z5 := ZR0Z3;
+      Z6 := ZR0Z4;
+      Z7 := Z3 + 2;
+      Z8 := ZR0Z7;
+      Z7 := Z3 + 3;
+      Z1 := ZR0Z7;   (* シンボル種別 *)
+      IF Z1 = 6 THEN
+        (* クラス名。実行時に作らないので番号を置くだけ *)
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(Z5);   (* クラス番号 *)
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 13;
+      ELSE
+        IF Z1 = 8 THEN
+          (* 組み込みクラス (Array / Hash)。番号を置くだけ *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(Z5);   (* 組み込みクラス番号 *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 14;
+        ELSE
+          IF Z1 = 5 THEN
+            (* 定数は値スロット。型タグごと写す *)
+            Z3 := Z6;
+            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[(Z3 - 4000) / 4].SLNUM;
+            VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := VMSLOT[(Z3 - 4000) / 4].SLTAG;
+          ELSE
+            (* クラスでも定数でもないシンボルを定数として読もうとした *)
+            VMSTATUS := 3;
+            VMERROR := 3;
+            EXIT;
+          END_IF;
+        END_IF;
+      END_IF;
+
+    ELSIF VMCURRENTOPCODE = 30 THEN
+      (* OP_SETCONST (BB): 定数 symbols[b] = R[a] (設定なら VM 状態へ) *)
+      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
+      (* シンボル表参照 (4ワード/エントリ) *)
+      Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
+      Z4 := Z3 + 1;
+      Z5 := ZR0Z3;
+      Z6 := ZR0Z4;
+      Z7 := Z3 + 2;
+      Z8 := ZR0Z7;
+      Z7 := Z3 + 3;
+      Z1 := ZR0Z7;   (* シンボル種別 *)
+      IF Z1 = 3 THEN
+        IF Z5 = 1 THEN
           (* 固定長でデバイスへ書いたときの余りを埋めるバイト *)
           VMSTRFILL := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
+        END_IF;
+      ELSE
+        IF Z1 = 5 THEN
+          (* 利用者の定数は値スロット。型タグごと写す *)
+          Z3 := Z6;
+          VMSLOT[(Z3 - 4000) / 4].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
+          VMSLOT[(Z3 - 4000) / 4].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
         END_IF;
       END_IF;
 
@@ -1403,8 +1757,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
       VMOPERANDC := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMFRAMESP = 0 THEN
         (* トップレベルには外側が無い *)
         VMSTATUS := 3;
@@ -1412,7 +1774,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       (* 定義元のフレームを c 段たどる *)
-      Z3 := (VMFRAMESP - 1) * 10 + 392 + Z9;
+      Z3 := (VMFRAMESP - 1) * 10 + 396 + Z9;
       Z4 := D4Z3;
       VMTEMP32 := 0;   (* 鎖が尽きた印 *)
       IF VMOPERANDC > 0 THEN
@@ -1420,7 +1782,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           IF Z4 = -1 THEN
             VMTEMP32 := 1;
           ELSE
-            Z3 := Z4 * 10 + 392 + Z9;
+            Z3 := Z4 * 10 + 396 + Z9;
             Z4 := D4Z3;
           END_IF;
         END_FOR;
@@ -1432,9 +1794,9 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       (* たどり着いたフレームのレジスタ窓。FRAME_NONE ならトップレベル *)
-      Z6 := 72;
+      Z6 := 76;
       IF Z4 <> -1 THEN
-        Z3 := Z4 * 10 + 392 + Z9;
+        Z3 := Z4 * 10 + 396 + Z9;
         Z6 := D3Z3;
       END_IF;
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[(Z6) / 4 + VMOPERANDB].SLNUM;
@@ -1446,8 +1808,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
       VMOPERANDC := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMFRAMESP = 0 THEN
         (* トップレベルには外側が無い *)
         VMSTATUS := 3;
@@ -1455,7 +1825,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       (* 定義元のフレームを c 段たどる *)
-      Z3 := (VMFRAMESP - 1) * 10 + 392 + Z9;
+      Z3 := (VMFRAMESP - 1) * 10 + 396 + Z9;
       Z4 := D4Z3;
       VMTEMP32 := 0;   (* 鎖が尽きた印 *)
       IF VMOPERANDC > 0 THEN
@@ -1463,7 +1833,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           IF Z4 = -1 THEN
             VMTEMP32 := 1;
           ELSE
-            Z3 := Z4 * 10 + 392 + Z9;
+            Z3 := Z4 * 10 + 396 + Z9;
             Z4 := D4Z3;
           END_IF;
         END_FOR;
@@ -1475,9 +1845,9 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       (* たどり着いたフレームのレジスタ窓。FRAME_NONE ならトップレベル *)
-      Z6 := 72;
+      Z6 := 76;
       IF Z4 <> -1 THEN
-        Z3 := Z4 * 10 + 392 + Z9;
+        Z3 := Z4 * 10 + 396 + Z9;
         Z6 := D3Z3;
       END_IF;
       VMSLOT[(Z6) / 4 + VMOPERANDB].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
@@ -1487,20 +1857,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_GETIDX (B): R[a] = R[a][R[a+1]] (デバイス・配列・文字列) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 11 THEN
         (* デバイス参照から種別・幅・アドレスを取り出す *)
         Z8 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 / 16;   (* アクセス幅 *)
         Z5 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 - Z8 * 16;   (* デバイス種別 *)
         (* アドレス = ベース + 添字。範囲外は黙って別の場所を読み書きしてしまうため弾く *)
+        (* **上も下も同じエラーなので 1 つの条件で見ます** (`in_range`) *)
         VMTEMP32L := INT_TO_DINT(VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0) + VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM;
-        IF VMTEMP32L >= 0 THEN
-          IF VMTEMP32L <= 65535 THEN
-            Z6 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-          ELSE
-            VMSTATUS := 3;
-            VMERROR := 2;
-            EXIT;
-          END_IF;
+        IF (VMTEMP32L >= 0) AND (VMTEMP32L <= 65535) THEN
+          Z6 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
         ELSE
           VMSTATUS := 3;
           VMERROR := 2;
@@ -1528,13 +1894,203 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             VMERROR := 10;
             EXIT;
           END_IF;
-          (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+          (* プールの空きスロットを決める *)
           IF VMARRAYSP >= 32 THEN
-            VMSTATUS := 3;
-            VMERROR := 10;
-            EXIT;
+            (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+            (* 空き表から配る。32 なら尽きた印 *)
+            VMW3677 := 32;
+            (* アドレスを載せる Z を 1 本借りる *)
+            VMW3681 := Z6;
+            (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+            IF VMW3687 < 32 THEN
+              FOR VMW3676 := VMW3687 TO 31 DO
+                (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                Z6 := VMW3676 * 52 + 6012;
+                (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                  VMW3677 := VMW3676;
+                END_IF;
+              END_FOR;
+            END_IF;
+            (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+            VMW3687 := VMW3677 + 1;
+            (* 借りた Z を返す *)
+            Z6 := VMW3681;
+            IF VMW3677 >= 32 THEN
+              (* 空き表も尽きた。**ここで初めて走査する** *)
+              (* --- 回収 (使い切ったときだけ走る) --- *)
+              (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+              VMW3681 := Z6;
+              VMW3682 := Z7;
+              (* 印と走査済みを消す *)
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                D1Z6 := 0;
+                D2Z6 := 0;
+              END_FOR;
+              (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+              (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+              FOR VMW3676 := 0 TO 379 DO
+                IF VMW3676 < 80 THEN
+                  Z7 := VMW3676 * 4 + 4076;
+                ELSE
+                  Z7 := (VMW3676 - 80) * 4 + 4812;
+                END_IF;
+                VMW3678 := D0Z7;
+                IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                  IF VMW3678 = 9 THEN
+                    (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                    (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                    Z6 := (D1Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                    Z6 := (D2Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                  ELSIF VMW3678 = 10 THEN
+                    (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                    IF D1Z7 > 0 THEN
+                      Z6 := (D1Z7 - 1) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 10;
+                        VMW3680 := 1;
+                      END_IF;
+                    END_IF;
+                  ELSE
+                    (* 文字列と配列。値がそのままスロット番号 *)
+                    Z6 := (D1Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := VMW3678;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+              (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+              (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+              IF VMW3679 > 0 THEN
+                Z6 := (VMW3679 - 1) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+              (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+              (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+              (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+              (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+              (* ルート走査で印が付いているので 1 周は回す *)
+              VMW3680 := 1;
+              FOR VMW3683 := 0 TO 31 DO
+                IF VMW3680 <> 0 THEN
+                  VMW3680 := 0;
+                  FOR VMW3676 := 0 TO 31 DO
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                    VMW3684 := Z6;
+                    VMW3678 := D1Z6;
+                    IF VMW3678 <> 0 THEN
+                      IF D2Z6 = 0 THEN
+                        D2Z6 := 1;
+                        (* 文字列の中身はバイト列。辿らない *)
+                        IF VMW3678 <> 7 THEN
+                          IF VMW3678 = 10 THEN
+                            (* インスタンス変数は容量いっぱい使う *)
+                            VMW3686 := 12;
+                          ELSE
+                            (* 配列は要素数まで *)
+                            VMW3686 := D0Z6;
+                          END_IF;
+                          (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                          (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                          (* プールの外へ印を書きに行くことがある *)
+                          (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                          IF VMW3686 > 0 THEN
+                            VMW3686 := VMW3686 - 1;
+                            (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                            FOR VMW3685 := 0 TO VMW3686 DO
+                              Z7 := VMW3684 + 4 + VMW3685 * 4;
+                              VMW3678 := D0Z7;
+                              IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                IF VMW3678 = 9 THEN
+                                  (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                  (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                  Z6 := (D1Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 8;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                  Z6 := (D2Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 8;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                ELSIF VMW3678 = 10 THEN
+                                  (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                  IF D1Z7 > 0 THEN
+                                    Z6 := (D1Z7 - 1) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 10;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  END_IF;
+                                ELSE
+                                  (* 文字列と配列。値がそのままスロット番号 *)
+                                  Z6 := (D1Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := VMW3678;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                END_IF;
+                              END_IF;
+                            END_FOR;
+                          END_IF;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+              END_FOR;
+              (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+              VMW3687 := 0;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              Z7 := VMW3682;
+              (* 空き表から配る。32 なら尽きた印 *)
+              VMW3677 := 32;
+              (* アドレスを載せる Z を 1 本借りる *)
+              VMW3681 := Z6;
+              (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+              IF VMW3687 < 32 THEN
+                FOR VMW3676 := VMW3687 TO 31 DO
+                  (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                  IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                    VMW3677 := VMW3676;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+              VMW3687 := VMW3677 + 1;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              IF VMW3677 >= 32 THEN
+                (* 全スロットが生きている。回収しても足りない *)
+                VMSTATUS := 3;
+                VMERROR := 10;
+                EXIT;
+              END_IF;
+            END_IF;
+          ELSE
+            (* まだ順に渡せる *)
+            VMW3677 := VMARRAYSP;
           END_IF;
-          Z3 := VMARRAYSP * 52 + 5816;
+          Z3 := VMW3677 * 52 + 6012;
           D0Z3 := VMSTRTEMP;
           (* ワード単位で写す。並びが同じなので詰め替えは要らない *)
           VMSTRLIMIT := VMSTRTEMP + 1;
@@ -1575,9 +2131,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             Z7 := VMDISPATCH;
             D0Z4 := Z7 * 256;
           END_IF;
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
           VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 7;
-          VMARRAYSP := VMARRAYSP + 1;
+          (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+          IF VMW3677 = VMARRAYSP THEN
+            VMARRAYSP := VMARRAYSP + 1;
+          END_IF;
         ELSE
           (* デバイスタイプ別読み取り *)
           (* ワードデバイス (EM, DM, ZF): Z8 (access_type) で幅を選ぶ *)
@@ -1866,7 +2425,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       ELSIF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 8 THEN
         (* スロットの見出し。R[a] を書き換える前に読む *)
         Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-        Z4 := Z4 * 52 + 5816;
+        Z4 := Z4 * 52 + 6012;
         VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
         (* 負の添字は後ろから数える (Ruby の a[-1] は最後の要素) *)
         VMTEMP32L := VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM;
@@ -1889,10 +2448,10 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       ELSIF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 9 THEN
         (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
         Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-        Z4 := Z4 * 52 + 5816;
+        Z4 := Z4 * 52 + 6012;
         VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
         Z5 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1;   (* 値の配列 *)
-        Z5 := Z5 * 52 + 5816;
+        Z5 := Z5 * 52 + 6012;
         (* 鍵を先頭から探す。一致は型と値の両方 (Ruby の eql? と同じ) *)
         VMTEMP32L := -1;
         IF VMTEMP32BL > 0 THEN
@@ -1910,10 +2469,10 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                   VMSTRSAVEDZ := Z3;
                   VMSTRFLAG := 0;
                   Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[(Z7 - 4000) / 4].SLNUM));
-                  Z3 := Z3 * 52 + 5816;
+                  Z3 := Z3 * 52 + 6012;
                   VMSTRTEMP := D0Z3;   (* バイト数 *)
                   Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                  Z3 := Z3 * 52 + 5816;
+                  Z3 := Z3 * 52 + 6012;
                   IF VMSTRTEMP = D0Z3 THEN
                     (* バイト数が同じ。ここから中身を見る *)
                     VMSTRFLAG := 1;
@@ -1923,11 +2482,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                       VMSTRLIMIT := VMSTRLIMIT - 1;
                       FOR VMSTRINDEX := 0 TO VMSTRLIMIT DO
                         Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[(Z7 - 4000) / 4].SLNUM));
-                        Z3 := Z3 * 52 + 5816;
+                        Z3 := Z3 * 52 + 6012;
                         Z3 := VMSTRINDEX + Z3 + 4;
                         VMSTRTEMP := D0Z3;
                         Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                        Z3 := Z3 * 52 + 5816;
+                        Z3 := Z3 * 52 + 6012;
                         Z3 := VMSTRINDEX + Z3 + 4;
                         IF VMSTRTEMP <> D0Z3 THEN
                           VMSTRFLAG := 0;
@@ -1961,7 +2520,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         END_IF;
       ELSIF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 7 THEN
         Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-        Z4 := Z4 * 52 + 5816;
+        Z4 := Z4 * 52 + 6012;
         VMTEMP32L := VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM;
         IF VMTEMP32L < 0 THEN
           (* 負の添字は後ろから数える。文字数が要るので一度なめる *)
@@ -1995,10 +2554,8 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               VMSTRFLAG := 1;
               IF VMSTRENCODING = 0 THEN
                 (* 継続バイト (10xxxxxx) は文字の途中 *)
-                IF Z7 >= 128 THEN
-                  IF Z7 < 192 THEN
-                    VMSTRFLAG := 0;
-                  END_IF;
+                IF (Z7 >= 128) AND (Z7 < 192) THEN
+                  VMSTRFLAG := 0;
                 END_IF;
               ELSIF VMSTRENCODING = 1 THEN
                 IF VMSTRSKIP = 1 THEN
@@ -2007,15 +2564,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                   VMSTRSKIP := 0;
                 ELSE
                   (* 先導バイト (0x81-0x9F, 0xE0-0xEF) なら次のバイトは後続 *)
-                  IF Z7 >= 129 THEN
-                    IF Z7 <= 159 THEN
-                      VMSTRSKIP := 1;
-                    END_IF;
+                  IF (Z7 >= 129) AND (Z7 <= 159) THEN
+                    VMSTRSKIP := 1;
                   END_IF;
-                  IF Z7 >= 224 THEN
-                    IF Z7 <= 239 THEN
-                      VMSTRSKIP := 1;
-                    END_IF;
+                  IF (Z7 >= 224) AND (Z7 <= 239) THEN
+                    VMSTRSKIP := 1;
                   END_IF;
                 END_IF;
               END_IF;
@@ -2076,10 +2629,8 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               VMSTRFLAG := 1;
               IF VMSTRENCODING = 0 THEN
                 (* 継続バイト (10xxxxxx) は文字の途中 *)
-                IF Z7 >= 128 THEN
-                  IF Z7 < 192 THEN
-                    VMSTRFLAG := 0;
-                  END_IF;
+                IF (Z7 >= 128) AND (Z7 < 192) THEN
+                  VMSTRFLAG := 0;
                 END_IF;
               ELSIF VMSTRENCODING = 1 THEN
                 IF VMSTRSKIP = 1 THEN
@@ -2088,15 +2639,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                   VMSTRSKIP := 0;
                 ELSE
                   (* 先導バイト (0x81-0x9F, 0xE0-0xEF) なら次のバイトは後続 *)
-                  IF Z7 >= 129 THEN
-                    IF Z7 <= 159 THEN
-                      VMSTRSKIP := 1;
-                    END_IF;
+                  IF (Z7 >= 129) AND (Z7 <= 159) THEN
+                    VMSTRSKIP := 1;
                   END_IF;
-                  IF Z7 >= 224 THEN
-                    IF Z7 <= 239 THEN
-                      VMSTRSKIP := 1;
-                    END_IF;
+                  IF (Z7 >= 224) AND (Z7 <= 239) THEN
+                    VMSTRSKIP := 1;
                   END_IF;
                 END_IF;
               END_IF;
@@ -2121,14 +2668,204 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
             VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 1;
           ELSE
-            (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+            (* プールの空きスロットを決める *)
             IF VMARRAYSP >= 32 THEN
-              VMSTATUS := 3;
-              VMERROR := 10;
-              EXIT;
+              (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+              (* 空き表から配る。32 なら尽きた印 *)
+              VMW3677 := 32;
+              (* アドレスを載せる Z を 1 本借りる *)
+              VMW3681 := Z6;
+              (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+              IF VMW3687 < 32 THEN
+                FOR VMW3676 := VMW3687 TO 31 DO
+                  (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                  IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                    VMW3677 := VMW3676;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+              VMW3687 := VMW3677 + 1;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              IF VMW3677 >= 32 THEN
+                (* 空き表も尽きた。**ここで初めて走査する** *)
+                (* --- 回収 (使い切ったときだけ走る) --- *)
+                (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+                VMW3681 := Z6;
+                VMW3682 := Z7;
+                (* 印と走査済みを消す *)
+                FOR VMW3676 := 0 TO 31 DO
+                  Z6 := VMW3676 * 52 + 6012;
+                  D1Z6 := 0;
+                  D2Z6 := 0;
+                END_FOR;
+                (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+                (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+                FOR VMW3676 := 0 TO 379 DO
+                  IF VMW3676 < 80 THEN
+                    Z7 := VMW3676 * 4 + 4076;
+                  ELSE
+                    Z7 := (VMW3676 - 80) * 4 + 4812;
+                  END_IF;
+                  VMW3678 := D0Z7;
+                  IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                    IF VMW3678 = 9 THEN
+                      (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                      (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                      Z6 := (D2Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                    ELSIF VMW3678 = 10 THEN
+                      (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                      IF D1Z7 > 0 THEN
+                        Z6 := (D1Z7 - 1) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 10;
+                          VMW3680 := 1;
+                        END_IF;
+                      END_IF;
+                    ELSE
+                      (* 文字列と配列。値がそのままスロット番号 *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := VMW3678;
+                        VMW3680 := 1;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_FOR;
+                (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+                (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+                IF VMW3679 > 0 THEN
+                  Z6 := (VMW3679 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+                (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+                (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+                (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+                (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+                (* ルート走査で印が付いているので 1 周は回す *)
+                VMW3680 := 1;
+                FOR VMW3683 := 0 TO 31 DO
+                  IF VMW3680 <> 0 THEN
+                    VMW3680 := 0;
+                    FOR VMW3676 := 0 TO 31 DO
+                      Z6 := VMW3676 * 52 + 6012;
+                      (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                      VMW3684 := Z6;
+                      VMW3678 := D1Z6;
+                      IF VMW3678 <> 0 THEN
+                        IF D2Z6 = 0 THEN
+                          D2Z6 := 1;
+                          (* 文字列の中身はバイト列。辿らない *)
+                          IF VMW3678 <> 7 THEN
+                            IF VMW3678 = 10 THEN
+                              (* インスタンス変数は容量いっぱい使う *)
+                              VMW3686 := 12;
+                            ELSE
+                              (* 配列は要素数まで *)
+                              VMW3686 := D0Z6;
+                            END_IF;
+                            (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                            (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                            (* プールの外へ印を書きに行くことがある *)
+                            (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                            IF VMW3686 > 0 THEN
+                              VMW3686 := VMW3686 - 1;
+                              (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                              FOR VMW3685 := 0 TO VMW3686 DO
+                                Z7 := VMW3684 + 4 + VMW3685 * 4;
+                                VMW3678 := D0Z7;
+                                IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                  IF VMW3678 = 9 THEN
+                                    (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                    (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                    Z6 := (D2Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  ELSIF VMW3678 = 10 THEN
+                                    (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                    IF D1Z7 > 0 THEN
+                                      Z6 := (D1Z7 - 1) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 10;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    END_IF;
+                                  ELSE
+                                    (* 文字列と配列。値がそのままスロット番号 *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := VMW3678;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  END_IF;
+                                END_IF;
+                              END_FOR;
+                            END_IF;
+                          END_IF;
+                        END_IF;
+                      END_IF;
+                    END_FOR;
+                  END_IF;
+                END_FOR;
+                (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+                VMW3687 := 0;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                Z7 := VMW3682;
+                (* 空き表から配る。32 なら尽きた印 *)
+                VMW3677 := 32;
+                (* アドレスを載せる Z を 1 本借りる *)
+                VMW3681 := Z6;
+                (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                IF VMW3687 < 32 THEN
+                  FOR VMW3676 := VMW3687 TO 31 DO
+                    (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                    IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                      VMW3677 := VMW3676;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+                (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                VMW3687 := VMW3677 + 1;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                IF VMW3677 >= 32 THEN
+                  (* 全スロットが生きている。回収しても足りない *)
+                  VMSTATUS := 3;
+                  VMERROR := 10;
+                  EXIT;
+                END_IF;
+              END_IF;
+            ELSE
+              (* まだ順に渡せる *)
+              VMW3677 := VMARRAYSP;
             END_IF;
-            Z3 := VMARRAYSP;
-            Z3 := Z3 * 52 + 5816;
+            Z3 := VMW3677;
+            Z3 := Z3 * 52 + 6012;
             VMTEMP32L := 0;   (* 新しいスロットは空から始める *)
             VMTEMP32BL := INT_TO_DINT(VMSTRFOUNDEND) - INT_TO_DINT(VMSTRFOUND);   (* その文字のバイト数 *)
             IF VMTEMP32BL > 0 THEN
@@ -2189,9 +2926,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             (* 長さを更新する *)
             VMTEMP32L := VMTEMP32L + VMTEMP32BL;
             D0Z3 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
             VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 7;
-            VMARRAYSP := VMARRAYSP + 1;
+            (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+            IF VMW3677 = VMARRAYSP THEN
+              VMARRAYSP := VMARRAYSP + 1;
+            END_IF;
           END_IF;
         END_IF;
       ELSIF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 4 THEN
@@ -2274,20 +3014,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_SETIDX (B): R[a][R[a+1]] = R[a+2] (デバイス・配列) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 11 THEN
         (* デバイス参照から種別・幅・アドレスを取り出す *)
         Z8 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 / 16;   (* アクセス幅 *)
         Z5 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 - Z8 * 16;   (* デバイス種別 *)
         (* アドレス = ベース + 添字。範囲外は黙って別の場所を読み書きしてしまうため弾く *)
+        (* **上も下も同じエラーなので 1 つの条件で見ます** (`in_range`) *)
         VMTEMP32L := INT_TO_DINT(VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0) + VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM;
-        IF VMTEMP32L >= 0 THEN
-          IF VMTEMP32L <= 65535 THEN
-            Z6 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-          ELSE
-            VMSTATUS := 3;
-            VMERROR := 2;
-            EXIT;
-          END_IF;
+        IF (VMTEMP32L >= 0) AND (VMTEMP32L <= 65535) THEN
+          Z6 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
         ELSE
           VMSTATUS := 3;
           VMERROR := 2;
@@ -2306,7 +3042,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           Z7 := Z8 / 16;
           (* 文字列スロットの見出し *)
           Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 2].SLNUM));
-          Z4 := Z4 * 52 + 5816;
+          Z4 := Z4 * 52 + 6012;
           VMTEMP32BL := INT_TO_DINT(D0Z4);   (* バイト数 *)
           (* 書く長さと埋めるバイトを決める *)
           IF Z7 = 0 THEN
@@ -2433,7 +3169,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           END_IF;
           (* スロットの見出しと書き先の先頭。どちらもループの中で動かさない *)
           Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 2].SLNUM));
-          Z4 := Z4 * 52 + 5816;
+          Z4 := Z4 * 52 + 6012;
           VMSTRTEMP := Z6;   (* 書き先の先頭 *)
           VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
           (* 数値でない要素があった印。FOR を出てから判定する *)
@@ -2444,10 +3180,8 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             FOR VMSTRINDEX := 0 TO Z7 DO
               Z3 := VMSTRINDEX * 4 + Z4 + 4;
               VMSTRCOUNT := 0;
-              IF VMSLOT[(Z3 - 4000) / 4].SLTAG >= 4 THEN
-                IF VMSLOT[(Z3 - 4000) / 4].SLTAG <= 5 THEN
-                  VMSTRCOUNT := 1;
-                END_IF;
+              IF (VMSLOT[(Z3 - 4000) / 4].SLTAG >= 4) AND (VMSLOT[(Z3 - 4000) / 4].SLTAG <= 5) THEN
+                VMSTRCOUNT := 1;
               END_IF;
               IF VMSTRCOUNT = 0 THEN
                 VMSTRFLAG := 1;
@@ -2876,7 +3610,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       ELSIF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 8 THEN
         (* スロットの見出し。R[a] を書き換える前に読む *)
         Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-        Z4 := Z4 * 52 + 5816;
+        Z4 := Z4 * 52 + 6012;
         VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
         (* 負の添字は後ろから数える (Ruby の a[-1] は最後の要素) *)
         VMTEMP32L := VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM;
@@ -2917,10 +3651,10 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       ELSIF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 9 THEN
         (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
         Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-        Z4 := Z4 * 52 + 5816;
+        Z4 := Z4 * 52 + 6012;
         VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
         Z5 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1;   (* 値の配列 *)
-        Z5 := Z5 * 52 + 5816;
+        Z5 := Z5 * 52 + 6012;
         (* 鍵を先頭から探す。一致は型と値の両方 (Ruby の eql? と同じ) *)
         VMTEMP32L := -1;
         IF VMTEMP32BL > 0 THEN
@@ -2938,10 +3672,10 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                   VMSTRSAVEDZ := Z3;
                   VMSTRFLAG := 0;
                   Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[(Z7 - 4000) / 4].SLNUM));
-                  Z3 := Z3 * 52 + 5816;
+                  Z3 := Z3 * 52 + 6012;
                   VMSTRTEMP := D0Z3;   (* バイト数 *)
                   Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                  Z3 := Z3 * 52 + 5816;
+                  Z3 := Z3 * 52 + 6012;
                   IF VMSTRTEMP = D0Z3 THEN
                     (* バイト数が同じ。ここから中身を見る *)
                     VMSTRFLAG := 1;
@@ -2951,11 +3685,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                       VMSTRLIMIT := VMSTRLIMIT - 1;
                       FOR VMSTRINDEX := 0 TO VMSTRLIMIT DO
                         Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[(Z7 - 4000) / 4].SLNUM));
-                        Z3 := Z3 * 52 + 5816;
+                        Z3 := Z3 * 52 + 6012;
                         Z3 := VMSTRINDEX + Z3 + 4;
                         VMSTRTEMP := D0Z3;
                         Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                        Z3 := Z3 * 52 + 5816;
+                        Z3 := Z3 * 52 + 6012;
                         Z3 := VMSTRINDEX + Z3 + 4;
                         IF VMSTRTEMP <> D0Z3 THEN
                           VMSTRFLAG := 0;
@@ -3020,6 +3754,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       Z4 := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDA := Z3 * 256 + Z4;
+      VMEXT2 := 0;
       VMPC := VMPC + VMOPERANDA;
 
     ELSIF VMCURRENTOPCODE = 38 THEN
@@ -3032,7 +3767,23 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       Z4 := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := Z3 * 256 + Z4;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 2 THEN
+        VMPC := VMPC + VMOPERANDB;
+      END_IF;
+
+    ELSIF VMCURRENTOPCODE = 39 THEN
+      (* OP_JMPNOT (BS): if R[a] が偽 (nil/false) then PC += signed16(b) *)
+      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      (* 16bit big-endian: hi byte, lo byte *)
+      Z3 := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      Z4 := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      VMOPERANDB := Z3 * 256 + Z4;
+      VMEXT2 := 0;
+      IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 2 THEN
         VMPC := VMPC + VMOPERANDB;
       END_IF;
 
@@ -3043,23 +3794,9 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       EXIT;
 
     END_IF;
-  ELSIF VMCURRENTOPCODE <= 56 THEN
-    (* オペコード 0x27 - 0x38 *)
-    IF VMCURRENTOPCODE = 39 THEN
-      (* OP_JMPNOT (BS): if R[a] が偽 (nil/false) then PC += signed16(b) *)
-      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
-      VMPC := VMPC + 1;
-      (* 16bit big-endian: hi byte, lo byte *)
-      Z3 := VMCODE[VMPC + VMCURBYTECODE];
-      VMPC := VMPC + 1;
-      Z4 := VMCODE[VMPC + VMCURBYTECODE];
-      VMPC := VMPC + 1;
-      VMOPERANDB := Z3 * 256 + Z4;
-      IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 2 THEN
-        VMPC := VMPC + VMOPERANDB;
-      END_IF;
-
-    ELSIF VMCURRENTOPCODE = 40 THEN
+  ELSIF VMCURRENTOPCODE <= 60 THEN
+    (* オペコード 0x28 - 0x3C *)
+    IF VMCURRENTOPCODE = 40 THEN
       (* OP_JMPNIL (BS): if R[a] が nil then PC += signed16(b) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
@@ -3069,6 +3806,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       Z4 := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := Z3 * 256 + Z4;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 1 THEN
         VMPC := VMPC + VMOPERANDB;
       END_IF;
@@ -3079,8 +3817,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
       VMOPERANDC := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       (* シンボル表参照 (4ワード/エントリ) *)
       Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
       Z5 := ZR0Z3;   (* メソッド番号 *)
@@ -3098,61 +3844,45 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       Z6 := ZR0Z3;   (* ユーザー定義メソッドID *)
       IF Z5 <> 0 THEN
         (* 組み込みメソッド。フレームを積まずその場で計算する *)
-        IF VMOPERANDC <> Z8 THEN
-          (* 引数の数が定義と違う *)
-          (* オペランドは位置引数とキーワード引数の数を4ビットずつ詰めたもの。 *)
-          (* 普通の呼び出しでは引数の数と一致し、スプラットやキーワード付きは弾かれる *)
-          VMSTATUS := 3;
-          VMERROR := 3;
-          EXIT;
+        (* new だけは引数の数を突き合わせない。クラスごとに違うので *)
+        (* initialize の OP_ENTER に任せる *)
+        IF Z5 <> 28 THEN
+          IF VMOPERANDC <> Z8 THEN
+            (* 引数の数が定義と違う *)
+            (* オペランドは位置引数とキーワード引数の数を4ビットずつ詰めたもの。 *)
+            (* 普通の呼び出しでは引数の数と一致し、スプラットやキーワード付きは弾かれる *)
+            VMSTATUS := 3;
+            VMERROR := 3;
+            EXIT;
+          END_IF;
         END_IF;
         (* メソッド番号の区分ごとにレシーバのタグの範囲を見る (METHOD_RECEIVER_GROUPS) *)
         (* 3 未満 (!= と !) はどの型でも呼べる *)
         IF Z5 >= 3 THEN
           IF Z5 <= 17 THEN
             (* 数値 (タグ 4-5) *)
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4 THEN
-              VMSTATUS := 3;
-              VMERROR := 4;
-              EXIT;
-            END_IF;
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 5 THEN
+            IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 5) THEN
               VMSTATUS := 3;
               VMERROR := 4;
               EXIT;
             END_IF;
           ELSIF Z5 <= 19 THEN
             (* 文字列・配列・ハッシュ (タグ 7-9) *)
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 7 THEN
-              VMSTATUS := 3;
-              VMERROR := 4;
-              EXIT;
-            END_IF;
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9 THEN
+            IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 7) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
               VMSTATUS := 3;
               VMERROR := 4;
               EXIT;
             END_IF;
           ELSIF Z5 <= 20 THEN
             (* 整数・文字列・配列 (タグ 4-8) *)
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4 THEN
-              VMSTATUS := 3;
-              VMERROR := 4;
-              EXIT;
-            END_IF;
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 8 THEN
+            IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 8) THEN
               VMSTATUS := 3;
               VMERROR := 4;
               EXIT;
             END_IF;
           ELSIF Z5 <= 21 THEN
             (* 配列・ハッシュ (タグ 8-9) *)
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8 THEN
-              VMSTATUS := 3;
-              VMERROR := 4;
-              EXIT;
-            END_IF;
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9 THEN
+            IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
               VMSTATUS := 3;
               VMERROR := 4;
               EXIT;
@@ -3178,9 +3908,23 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               VMERROR := 4;
               EXIT;
             END_IF;
-          ELSE
+          ELSIF Z5 <= 27 THEN
             (* self (タグ 10) *)
             IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <> 10 THEN
+              VMSTATUS := 3;
+              VMERROR := 4;
+              EXIT;
+            END_IF;
+          ELSIF Z5 <= 28 THEN
+            (* クラス (タグ 13-14) *)
+            IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 13) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 14) THEN
+              VMSTATUS := 3;
+              VMERROR := 4;
+              EXIT;
+            END_IF;
+          ELSE
+            (* 配列・ハッシュ (タグ 8-9) *)
+            IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
               VMSTATUS := 3;
               VMERROR := 4;
               EXIT;
@@ -3196,16 +3940,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           (* シンボルや配列のタグは 4 より大きいので、上限も見ないと *)
           (* 番号やスロット番号が数値として比べられてしまう *)
           Z3 := 0;
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG >= 4 THEN
-            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 5 THEN
-              Z3 := 1;
-            END_IF;
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG >= 4) AND (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 5) THEN
+            Z3 := 1;
           END_IF;
           Z4 := 0;
-          IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG >= 4 THEN
-            IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG <= 5 THEN
-              Z4 := 1;
-            END_IF;
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG >= 4) AND (VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG <= 5) THEN
+            Z4 := 1;
           END_IF;
           IF Z3 = 1 THEN
             IF Z4 = 1 THEN
@@ -3242,10 +3982,10 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                 VMSTRSAVEDZ := Z3;
                 VMSTRFLAG := 0;
                 Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-                Z3 := Z3 * 52 + 5816;
+                Z3 := Z3 * 52 + 6012;
                 VMSTRTEMP := D0Z3;   (* バイト数 *)
                 Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                Z3 := Z3 * 52 + 5816;
+                Z3 := Z3 * 52 + 6012;
                 IF VMSTRTEMP = D0Z3 THEN
                   (* バイト数が同じ。ここから中身を見る *)
                   VMSTRFLAG := 1;
@@ -3255,11 +3995,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                     VMSTRLIMIT := VMSTRLIMIT - 1;
                     FOR VMSTRINDEX := 0 TO VMSTRLIMIT DO
                       Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-                      Z3 := Z3 * 52 + 5816;
+                      Z3 := Z3 * 52 + 6012;
                       Z3 := VMSTRINDEX + Z3 + 4;
                       VMSTRTEMP := D0Z3;
                       Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                      Z3 := Z3 * 52 + 5816;
+                      Z3 := Z3 * 52 + 6012;
                       Z3 := VMSTRINDEX + Z3 + 4;
                       IF VMSTRTEMP <> D0Z3 THEN
                         VMSTRFLAG := 0;
@@ -3581,12 +4321,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 9 THEN
             (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
             Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-            Z4 := Z4 * 52 + 5816;
+            Z4 := Z4 * 52 + 6012;
             VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
           ELSE
             (* スロットの見出し。R[a] を書き換える前に読む *)
             Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-            Z4 := Z4 * 52 + 5816;
+            Z4 := Z4 * 52 + 6012;
             VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
             IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 7 THEN
               (* 文字列は文字数を返す。バイト数ではない *)
@@ -3620,10 +4360,8 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                   VMSTRFLAG := 1;
                   IF VMSTRENCODING = 0 THEN
                     (* 継続バイト (10xxxxxx) は文字の途中 *)
-                    IF Z7 >= 128 THEN
-                      IF Z7 < 192 THEN
-                        VMSTRFLAG := 0;
-                      END_IF;
+                    IF (Z7 >= 128) AND (Z7 < 192) THEN
+                      VMSTRFLAG := 0;
                     END_IF;
                   ELSIF VMSTRENCODING = 1 THEN
                     IF VMSTRSKIP = 1 THEN
@@ -3632,15 +4370,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                       VMSTRSKIP := 0;
                     ELSE
                       (* 先導バイト (0x81-0x9F, 0xE0-0xEF) なら次のバイトは後続 *)
-                      IF Z7 >= 129 THEN
-                        IF Z7 <= 159 THEN
-                          VMSTRSKIP := 1;
-                        END_IF;
+                      IF (Z7 >= 129) AND (Z7 <= 159) THEN
+                        VMSTRSKIP := 1;
                       END_IF;
-                      IF Z7 >= 224 THEN
-                        IF Z7 <= 239 THEN
-                          VMSTRSKIP := 1;
-                        END_IF;
+                      IF (Z7 >= 224) AND (Z7 <= 239) THEN
+                        VMSTRSKIP := 1;
                       END_IF;
                     END_IF;
                   END_IF;
@@ -3670,12 +4404,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 9 THEN
             (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
             Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-            Z4 := Z4 * 52 + 5816;
+            Z4 := Z4 * 52 + 6012;
             VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
           ELSE
             (* スロットの見出し。R[a] を書き換える前に読む *)
             Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-            Z4 := Z4 * 52 + 5816;
+            Z4 := Z4 * 52 + 6012;
             VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
           END_IF;
           IF VMTEMP32BL = 0 THEN
@@ -3792,9 +4526,9 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               EXIT;
             END_IF;
             Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-            Z3 := Z3 * 52 + 5816;
+            Z3 := Z3 * 52 + 6012;
             Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-            Z4 := Z4 * 52 + 5816;
+            Z4 := Z4 * 52 + 6012;
             VMTEMP32L := INT_TO_DINT(D0Z3);
             VMTEMP32BL := INT_TO_DINT(D0Z4);
             (* 1 スロットに収まること *)
@@ -3864,7 +4598,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           ELSIF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 8 THEN
             (* スロットの見出し。R[a] を書き換える前に読む *)
             Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-            Z4 := Z4 * 52 + 5816;
+            Z4 := Z4 * 52 + 6012;
             VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
             IF VMTEMP32BL >= 12 THEN
               (* 1 スロットの容量がいっぱい *)
@@ -3890,7 +4624,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           (* push *)
           (* スロットの見出し。R[a] を書き換える前に読む *)
           Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-          Z4 := Z4 * 52 + 5816;
+          Z4 := Z4 * 52 + 6012;
           VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
           IF VMTEMP32BL >= 12 THEN
             (* 1 スロットの容量がいっぱい *)
@@ -3910,7 +4644,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           (* key? *)
           (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
           Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-          Z4 := Z4 * 52 + 5816;
+          Z4 := Z4 * 52 + 6012;
           VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
           (* 鍵を先頭から探す。一致は型と値の両方 (Ruby の eql? と同じ) *)
           VMTEMP32L := -1;
@@ -3929,10 +4663,10 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                     VMSTRSAVEDZ := Z3;
                     VMSTRFLAG := 0;
                     Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[(Z7 - 4000) / 4].SLNUM));
-                    Z3 := Z3 * 52 + 5816;
+                    Z3 := Z3 * 52 + 6012;
                     VMSTRTEMP := D0Z3;   (* バイト数 *)
                     Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                    Z3 := Z3 * 52 + 5816;
+                    Z3 := Z3 * 52 + 6012;
                     IF VMSTRTEMP = D0Z3 THEN
                       (* バイト数が同じ。ここから中身を見る *)
                       VMSTRFLAG := 1;
@@ -3942,11 +4676,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                         VMSTRLIMIT := VMSTRLIMIT - 1;
                         FOR VMSTRINDEX := 0 TO VMSTRLIMIT DO
                           Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[(Z7 - 4000) / 4].SLNUM));
-                          Z3 := Z3 * 52 + 5816;
+                          Z3 := Z3 * 52 + 6012;
                           Z3 := VMSTRINDEX + Z3 + 4;
                           VMSTRTEMP := D0Z3;
                           Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                          Z3 := Z3 * 52 + 5816;
+                          Z3 := Z3 * 52 + 6012;
                           Z3 := VMSTRINDEX + Z3 + 4;
                           IF VMSTRTEMP <> D0Z3 THEN
                             VMSTRFLAG := 0;
@@ -3977,20 +4711,210 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           END_IF;
         ELSIF Z5 = 24 THEN
           (* keys *)
-          (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+          (* プールの空きスロットを決める *)
           IF VMARRAYSP >= 32 THEN
-            VMSTATUS := 3;
-            VMERROR := 10;
-            EXIT;
+            (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+            (* 空き表から配る。32 なら尽きた印 *)
+            VMW3677 := 32;
+            (* アドレスを載せる Z を 1 本借りる *)
+            VMW3681 := Z6;
+            (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+            IF VMW3687 < 32 THEN
+              FOR VMW3676 := VMW3687 TO 31 DO
+                (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                Z6 := VMW3676 * 52 + 6012;
+                (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                  VMW3677 := VMW3676;
+                END_IF;
+              END_FOR;
+            END_IF;
+            (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+            VMW3687 := VMW3677 + 1;
+            (* 借りた Z を返す *)
+            Z6 := VMW3681;
+            IF VMW3677 >= 32 THEN
+              (* 空き表も尽きた。**ここで初めて走査する** *)
+              (* --- 回収 (使い切ったときだけ走る) --- *)
+              (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+              VMW3681 := Z6;
+              VMW3682 := Z7;
+              (* 印と走査済みを消す *)
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                D1Z6 := 0;
+                D2Z6 := 0;
+              END_FOR;
+              (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+              (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+              FOR VMW3676 := 0 TO 379 DO
+                IF VMW3676 < 80 THEN
+                  Z7 := VMW3676 * 4 + 4076;
+                ELSE
+                  Z7 := (VMW3676 - 80) * 4 + 4812;
+                END_IF;
+                VMW3678 := D0Z7;
+                IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                  IF VMW3678 = 9 THEN
+                    (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                    (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                    Z6 := (D1Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                    Z6 := (D2Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                  ELSIF VMW3678 = 10 THEN
+                    (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                    IF D1Z7 > 0 THEN
+                      Z6 := (D1Z7 - 1) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 10;
+                        VMW3680 := 1;
+                      END_IF;
+                    END_IF;
+                  ELSE
+                    (* 文字列と配列。値がそのままスロット番号 *)
+                    Z6 := (D1Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := VMW3678;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+              (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+              (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+              IF VMW3679 > 0 THEN
+                Z6 := (VMW3679 - 1) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+              (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+              (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+              (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+              (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+              (* ルート走査で印が付いているので 1 周は回す *)
+              VMW3680 := 1;
+              FOR VMW3683 := 0 TO 31 DO
+                IF VMW3680 <> 0 THEN
+                  VMW3680 := 0;
+                  FOR VMW3676 := 0 TO 31 DO
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                    VMW3684 := Z6;
+                    VMW3678 := D1Z6;
+                    IF VMW3678 <> 0 THEN
+                      IF D2Z6 = 0 THEN
+                        D2Z6 := 1;
+                        (* 文字列の中身はバイト列。辿らない *)
+                        IF VMW3678 <> 7 THEN
+                          IF VMW3678 = 10 THEN
+                            (* インスタンス変数は容量いっぱい使う *)
+                            VMW3686 := 12;
+                          ELSE
+                            (* 配列は要素数まで *)
+                            VMW3686 := D0Z6;
+                          END_IF;
+                          (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                          (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                          (* プールの外へ印を書きに行くことがある *)
+                          (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                          IF VMW3686 > 0 THEN
+                            VMW3686 := VMW3686 - 1;
+                            (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                            FOR VMW3685 := 0 TO VMW3686 DO
+                              Z7 := VMW3684 + 4 + VMW3685 * 4;
+                              VMW3678 := D0Z7;
+                              IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                IF VMW3678 = 9 THEN
+                                  (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                  (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                  Z6 := (D1Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 8;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                  Z6 := (D2Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 8;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                ELSIF VMW3678 = 10 THEN
+                                  (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                  IF D1Z7 > 0 THEN
+                                    Z6 := (D1Z7 - 1) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 10;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  END_IF;
+                                ELSE
+                                  (* 文字列と配列。値がそのままスロット番号 *)
+                                  Z6 := (D1Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := VMW3678;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                END_IF;
+                              END_IF;
+                            END_FOR;
+                          END_IF;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+              END_FOR;
+              (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+              VMW3687 := 0;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              Z7 := VMW3682;
+              (* 空き表から配る。32 なら尽きた印 *)
+              VMW3677 := 32;
+              (* アドレスを載せる Z を 1 本借りる *)
+              VMW3681 := Z6;
+              (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+              IF VMW3687 < 32 THEN
+                FOR VMW3676 := VMW3687 TO 31 DO
+                  (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                  IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                    VMW3677 := VMW3676;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+              VMW3687 := VMW3677 + 1;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              IF VMW3677 >= 32 THEN
+                (* 全スロットが生きている。回収しても足りない *)
+                VMSTATUS := 3;
+                VMERROR := 10;
+                EXIT;
+              END_IF;
+            END_IF;
+          ELSE
+            (* まだ順に渡せる *)
+            VMW3677 := VMARRAYSP;
           END_IF;
           (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
           Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-          Z4 := Z4 * 52 + 5816;
+          Z4 := Z4 * 52 + 6012;
           VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
           Z5 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1;   (* 値の配列 *)
-          Z5 := Z5 * 52 + 5816;
+          Z5 := Z5 * 52 + 6012;
           (* 新しいスロットの見出し。組の数がそのまま要素数になる *)
-          Z2 := VMARRAYSP * 52 + 5816;
+          Z2 := VMW3677 * 52 + 6012;
           D0Z2 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));
           (* 写す。組の数 0 (空ハッシュ) では引き算もしない *)
           IF VMTEMP32BL > 0 THEN
@@ -4005,25 +4929,218 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           END_IF;
           (* R[a] はハッシュから配列に変わる。値ワードを 32 ビットで書くので *)
           (* 上位に入っていた値の配列のスロット番号も消える *)
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
           VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 8;
-          VMARRAYSP := VMARRAYSP + 1;
+          (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+          IF VMW3677 = VMARRAYSP THEN
+            VMARRAYSP := VMARRAYSP + 1;
+          END_IF;
         ELSIF Z5 = 25 THEN
           (* values *)
-          (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+          (* プールの空きスロットを決める *)
           IF VMARRAYSP >= 32 THEN
-            VMSTATUS := 3;
-            VMERROR := 10;
-            EXIT;
+            (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+            (* 空き表から配る。32 なら尽きた印 *)
+            VMW3677 := 32;
+            (* アドレスを載せる Z を 1 本借りる *)
+            VMW3681 := Z6;
+            (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+            IF VMW3687 < 32 THEN
+              FOR VMW3676 := VMW3687 TO 31 DO
+                (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                Z6 := VMW3676 * 52 + 6012;
+                (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                  VMW3677 := VMW3676;
+                END_IF;
+              END_FOR;
+            END_IF;
+            (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+            VMW3687 := VMW3677 + 1;
+            (* 借りた Z を返す *)
+            Z6 := VMW3681;
+            IF VMW3677 >= 32 THEN
+              (* 空き表も尽きた。**ここで初めて走査する** *)
+              (* --- 回収 (使い切ったときだけ走る) --- *)
+              (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+              VMW3681 := Z6;
+              VMW3682 := Z7;
+              (* 印と走査済みを消す *)
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                D1Z6 := 0;
+                D2Z6 := 0;
+              END_FOR;
+              (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+              (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+              FOR VMW3676 := 0 TO 379 DO
+                IF VMW3676 < 80 THEN
+                  Z7 := VMW3676 * 4 + 4076;
+                ELSE
+                  Z7 := (VMW3676 - 80) * 4 + 4812;
+                END_IF;
+                VMW3678 := D0Z7;
+                IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                  IF VMW3678 = 9 THEN
+                    (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                    (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                    Z6 := (D1Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                    Z6 := (D2Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                  ELSIF VMW3678 = 10 THEN
+                    (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                    IF D1Z7 > 0 THEN
+                      Z6 := (D1Z7 - 1) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 10;
+                        VMW3680 := 1;
+                      END_IF;
+                    END_IF;
+                  ELSE
+                    (* 文字列と配列。値がそのままスロット番号 *)
+                    Z6 := (D1Z7) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := VMW3678;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+              (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+              (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+              IF VMW3679 > 0 THEN
+                Z6 := (VMW3679 - 1) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+              (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+              (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+              (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+              (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+              (* ルート走査で印が付いているので 1 周は回す *)
+              VMW3680 := 1;
+              FOR VMW3683 := 0 TO 31 DO
+                IF VMW3680 <> 0 THEN
+                  VMW3680 := 0;
+                  FOR VMW3676 := 0 TO 31 DO
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                    VMW3684 := Z6;
+                    VMW3678 := D1Z6;
+                    IF VMW3678 <> 0 THEN
+                      IF D2Z6 = 0 THEN
+                        D2Z6 := 1;
+                        (* 文字列の中身はバイト列。辿らない *)
+                        IF VMW3678 <> 7 THEN
+                          IF VMW3678 = 10 THEN
+                            (* インスタンス変数は容量いっぱい使う *)
+                            VMW3686 := 12;
+                          ELSE
+                            (* 配列は要素数まで *)
+                            VMW3686 := D0Z6;
+                          END_IF;
+                          (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                          (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                          (* プールの外へ印を書きに行くことがある *)
+                          (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                          IF VMW3686 > 0 THEN
+                            VMW3686 := VMW3686 - 1;
+                            (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                            FOR VMW3685 := 0 TO VMW3686 DO
+                              Z7 := VMW3684 + 4 + VMW3685 * 4;
+                              VMW3678 := D0Z7;
+                              IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                IF VMW3678 = 9 THEN
+                                  (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                  (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                  Z6 := (D1Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 8;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                  Z6 := (D2Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 8;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                ELSIF VMW3678 = 10 THEN
+                                  (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                  IF D1Z7 > 0 THEN
+                                    Z6 := (D1Z7 - 1) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 10;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  END_IF;
+                                ELSE
+                                  (* 文字列と配列。値がそのままスロット番号 *)
+                                  Z6 := (D1Z7) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := VMW3678;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                END_IF;
+                              END_IF;
+                            END_FOR;
+                          END_IF;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+              END_FOR;
+              (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+              VMW3687 := 0;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              Z7 := VMW3682;
+              (* 空き表から配る。32 なら尽きた印 *)
+              VMW3677 := 32;
+              (* アドレスを載せる Z を 1 本借りる *)
+              VMW3681 := Z6;
+              (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+              IF VMW3687 < 32 THEN
+                FOR VMW3676 := VMW3687 TO 31 DO
+                  (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                  IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                    VMW3677 := VMW3676;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+              VMW3687 := VMW3677 + 1;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              IF VMW3677 >= 32 THEN
+                (* 全スロットが生きている。回収しても足りない *)
+                VMSTATUS := 3;
+                VMERROR := 10;
+                EXIT;
+              END_IF;
+            END_IF;
+          ELSE
+            (* まだ順に渡せる *)
+            VMW3677 := VMARRAYSP;
           END_IF;
           (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
           Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-          Z4 := Z4 * 52 + 5816;
+          Z4 := Z4 * 52 + 6012;
           VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
           Z5 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1;   (* 値の配列 *)
-          Z5 := Z5 * 52 + 5816;
+          Z5 := Z5 * 52 + 6012;
           (* 新しいスロットの見出し。組の数がそのまま要素数になる *)
-          Z2 := VMARRAYSP * 52 + 5816;
+          Z2 := VMW3677 * 52 + 6012;
           D0Z2 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));
           (* 写す。組の数 0 (空ハッシュ) では引き算もしない *)
           IF VMTEMP32BL > 0 THEN
@@ -4038,9 +5155,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           END_IF;
           (* R[a] はハッシュから配列に変わる。値ワードを 32 ビットで書くので *)
           (* 上位に入っていた値の配列のスロット番号も消える *)
-          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
           VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 8;
-          VMARRAYSP := VMARRAYSP + 1;
+          (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+          IF VMW3677 = VMARRAYSP THEN
+            VMARRAYSP := VMARRAYSP + 1;
+          END_IF;
         ELSIF Z5 = 26 THEN
           (* [] *)
           IF VMSLOT[VMREGSLOT + VMOPERANDA + 2].SLTAG <> 4 THEN
@@ -4123,13 +5243,203 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               VMERROR := 10;
               EXIT;
             END_IF;
-            (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+            (* プールの空きスロットを決める *)
             IF VMARRAYSP >= 32 THEN
-              VMSTATUS := 3;
-              VMERROR := 10;
-              EXIT;
+              (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+              (* 空き表から配る。32 なら尽きた印 *)
+              VMW3677 := 32;
+              (* アドレスを載せる Z を 1 本借りる *)
+              VMW3681 := Z6;
+              (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+              IF VMW3687 < 32 THEN
+                FOR VMW3676 := VMW3687 TO 31 DO
+                  (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                  IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                    VMW3677 := VMW3676;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+              VMW3687 := VMW3677 + 1;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              IF VMW3677 >= 32 THEN
+                (* 空き表も尽きた。**ここで初めて走査する** *)
+                (* --- 回収 (使い切ったときだけ走る) --- *)
+                (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+                VMW3681 := Z6;
+                VMW3682 := Z7;
+                (* 印と走査済みを消す *)
+                FOR VMW3676 := 0 TO 31 DO
+                  Z6 := VMW3676 * 52 + 6012;
+                  D1Z6 := 0;
+                  D2Z6 := 0;
+                END_FOR;
+                (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+                (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+                FOR VMW3676 := 0 TO 379 DO
+                  IF VMW3676 < 80 THEN
+                    Z7 := VMW3676 * 4 + 4076;
+                  ELSE
+                    Z7 := (VMW3676 - 80) * 4 + 4812;
+                  END_IF;
+                  VMW3678 := D0Z7;
+                  IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                    IF VMW3678 = 9 THEN
+                      (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                      (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                      Z6 := (D2Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                    ELSIF VMW3678 = 10 THEN
+                      (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                      IF D1Z7 > 0 THEN
+                        Z6 := (D1Z7 - 1) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 10;
+                          VMW3680 := 1;
+                        END_IF;
+                      END_IF;
+                    ELSE
+                      (* 文字列と配列。値がそのままスロット番号 *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := VMW3678;
+                        VMW3680 := 1;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_FOR;
+                (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+                (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+                IF VMW3679 > 0 THEN
+                  Z6 := (VMW3679 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+                (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+                (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+                (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+                (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+                (* ルート走査で印が付いているので 1 周は回す *)
+                VMW3680 := 1;
+                FOR VMW3683 := 0 TO 31 DO
+                  IF VMW3680 <> 0 THEN
+                    VMW3680 := 0;
+                    FOR VMW3676 := 0 TO 31 DO
+                      Z6 := VMW3676 * 52 + 6012;
+                      (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                      VMW3684 := Z6;
+                      VMW3678 := D1Z6;
+                      IF VMW3678 <> 0 THEN
+                        IF D2Z6 = 0 THEN
+                          D2Z6 := 1;
+                          (* 文字列の中身はバイト列。辿らない *)
+                          IF VMW3678 <> 7 THEN
+                            IF VMW3678 = 10 THEN
+                              (* インスタンス変数は容量いっぱい使う *)
+                              VMW3686 := 12;
+                            ELSE
+                              (* 配列は要素数まで *)
+                              VMW3686 := D0Z6;
+                            END_IF;
+                            (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                            (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                            (* プールの外へ印を書きに行くことがある *)
+                            (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                            IF VMW3686 > 0 THEN
+                              VMW3686 := VMW3686 - 1;
+                              (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                              FOR VMW3685 := 0 TO VMW3686 DO
+                                Z7 := VMW3684 + 4 + VMW3685 * 4;
+                                VMW3678 := D0Z7;
+                                IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                  IF VMW3678 = 9 THEN
+                                    (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                    (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                    Z6 := (D2Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  ELSIF VMW3678 = 10 THEN
+                                    (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                    IF D1Z7 > 0 THEN
+                                      Z6 := (D1Z7 - 1) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 10;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    END_IF;
+                                  ELSE
+                                    (* 文字列と配列。値がそのままスロット番号 *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := VMW3678;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  END_IF;
+                                END_IF;
+                              END_FOR;
+                            END_IF;
+                          END_IF;
+                        END_IF;
+                      END_IF;
+                    END_FOR;
+                  END_IF;
+                END_FOR;
+                (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+                VMW3687 := 0;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                Z7 := VMW3682;
+                (* 空き表から配る。32 なら尽きた印 *)
+                VMW3677 := 32;
+                (* アドレスを載せる Z を 1 本借りる *)
+                VMW3681 := Z6;
+                (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                IF VMW3687 < 32 THEN
+                  FOR VMW3676 := VMW3687 TO 31 DO
+                    (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                    IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                      VMW3677 := VMW3676;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+                (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                VMW3687 := VMW3677 + 1;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                IF VMW3677 >= 32 THEN
+                  (* 全スロットが生きている。回収しても足りない *)
+                  VMSTATUS := 3;
+                  VMERROR := 10;
+                  EXIT;
+                END_IF;
+              END_IF;
+            ELSE
+              (* まだ順に渡せる *)
+              VMW3677 := VMARRAYSP;
             END_IF;
-            Z4 := VMARRAYSP * 52 + 5816;
+            Z4 := VMW3677 * 52 + 6012;
             D0Z4 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));
             IF VMTEMP32BL > 0 THEN
               Z7 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));
@@ -4422,9 +5732,1116 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               END_FOR;
             END_IF;
             (* R[a] はデバイス参照から配列に変わる *)
-            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
             VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 8;
-            VMARRAYSP := VMARRAYSP + 1;
+            (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+            IF VMW3677 = VMARRAYSP THEN
+              VMARRAYSP := VMARRAYSP + 1;
+            END_IF;
+          END_IF;
+        ELSIF Z5 = 28 THEN
+          (* new *)
+          (* **組み込みクラスは作るものが違う。** メソッド表の行も持たない *)
+          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 14 THEN
+            IF VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 = 2 THEN
+              (* **Hash.new は引数を取れません。** 既定値 (Hash.new(0)) を *)
+              (* 覚える場所が無いためです (見出しの空きが 1 ワードしかない) *)
+              IF VMOPERANDC <> 0 THEN
+                VMSTATUS := 3;
+                VMERROR := 3;
+                EXIT;
+              END_IF;
+              (* ハッシュは配列 2 本。**別々に取る。** 回収が返すスロットは連続しない *)
+              (* プールの空きスロットを決める *)
+              IF VMARRAYSP >= 32 THEN
+                (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+                (* 空き表から配る。32 なら尽きた印 *)
+                VMW3677 := 32;
+                (* アドレスを載せる Z を 1 本借りる *)
+                VMW3681 := Z6;
+                (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                IF VMW3687 < 32 THEN
+                  FOR VMW3676 := VMW3687 TO 31 DO
+                    (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                    IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                      VMW3677 := VMW3676;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+                (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                VMW3687 := VMW3677 + 1;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                IF VMW3677 >= 32 THEN
+                  (* 空き表も尽きた。**ここで初めて走査する** *)
+                  (* --- 回収 (使い切ったときだけ走る) --- *)
+                  (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+                  VMW3681 := Z6;
+                  VMW3682 := Z7;
+                  (* 印と走査済みを消す *)
+                  FOR VMW3676 := 0 TO 31 DO
+                    Z6 := VMW3676 * 52 + 6012;
+                    D1Z6 := 0;
+                    D2Z6 := 0;
+                  END_FOR;
+                  (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+                  (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+                  FOR VMW3676 := 0 TO 379 DO
+                    IF VMW3676 < 80 THEN
+                      Z7 := VMW3676 * 4 + 4076;
+                    ELSE
+                      Z7 := (VMW3676 - 80) * 4 + 4812;
+                    END_IF;
+                    VMW3678 := D0Z7;
+                    IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                      IF VMW3678 = 9 THEN
+                        (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                        (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                        Z6 := (D1Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 8;
+                          VMW3680 := 1;
+                        END_IF;
+                        Z6 := (D2Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 8;
+                          VMW3680 := 1;
+                        END_IF;
+                      ELSIF VMW3678 = 10 THEN
+                        (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                        IF D1Z7 > 0 THEN
+                          Z6 := (D1Z7 - 1) * 52 + 6012;
+                          IF D1Z6 = 0 THEN
+                            D1Z6 := 10;
+                            VMW3680 := 1;
+                          END_IF;
+                        END_IF;
+                      ELSE
+                        (* 文字列と配列。値がそのままスロット番号 *)
+                        Z6 := (D1Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := VMW3678;
+                          VMW3680 := 1;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_FOR;
+                  (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+                  (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+                  IF VMW3679 > 0 THEN
+                    Z6 := (VMW3679 - 1) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                  (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+                  (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+                  (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+                  (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+                  (* ルート走査で印が付いているので 1 周は回す *)
+                  VMW3680 := 1;
+                  FOR VMW3683 := 0 TO 31 DO
+                    IF VMW3680 <> 0 THEN
+                      VMW3680 := 0;
+                      FOR VMW3676 := 0 TO 31 DO
+                        Z6 := VMW3676 * 52 + 6012;
+                        (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                        VMW3684 := Z6;
+                        VMW3678 := D1Z6;
+                        IF VMW3678 <> 0 THEN
+                          IF D2Z6 = 0 THEN
+                            D2Z6 := 1;
+                            (* 文字列の中身はバイト列。辿らない *)
+                            IF VMW3678 <> 7 THEN
+                              IF VMW3678 = 10 THEN
+                                (* インスタンス変数は容量いっぱい使う *)
+                                VMW3686 := 12;
+                              ELSE
+                                (* 配列は要素数まで *)
+                                VMW3686 := D0Z6;
+                              END_IF;
+                              (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                              (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                              (* プールの外へ印を書きに行くことがある *)
+                              (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                              IF VMW3686 > 0 THEN
+                                VMW3686 := VMW3686 - 1;
+                                (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                                FOR VMW3685 := 0 TO VMW3686 DO
+                                  Z7 := VMW3684 + 4 + VMW3685 * 4;
+                                  VMW3678 := D0Z7;
+                                  IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                    IF VMW3678 = 9 THEN
+                                      (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                      (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                      Z6 := (D1Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 8;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                      Z6 := (D2Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 8;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    ELSIF VMW3678 = 10 THEN
+                                      (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                      IF D1Z7 > 0 THEN
+                                        Z6 := (D1Z7 - 1) * 52 + 6012;
+                                        IF D1Z6 = 0 THEN
+                                          D1Z6 := 10;
+                                          VMW3680 := 1;
+                                        END_IF;
+                                      END_IF;
+                                    ELSE
+                                      (* 文字列と配列。値がそのままスロット番号 *)
+                                      Z6 := (D1Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := VMW3678;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    END_IF;
+                                  END_IF;
+                                END_FOR;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_IF;
+                      END_FOR;
+                    END_IF;
+                  END_FOR;
+                  (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+                  VMW3687 := 0;
+                  (* 借りた Z を返す *)
+                  Z6 := VMW3681;
+                  Z7 := VMW3682;
+                  (* 空き表から配る。32 なら尽きた印 *)
+                  VMW3677 := 32;
+                  (* アドレスを載せる Z を 1 本借りる *)
+                  VMW3681 := Z6;
+                  (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                  IF VMW3687 < 32 THEN
+                    FOR VMW3676 := VMW3687 TO 31 DO
+                      (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                      Z6 := VMW3676 * 52 + 6012;
+                      (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                      IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                        VMW3677 := VMW3676;
+                      END_IF;
+                    END_FOR;
+                  END_IF;
+                  (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                  VMW3687 := VMW3677 + 1;
+                  (* 借りた Z を返す *)
+                  Z6 := VMW3681;
+                  IF VMW3677 >= 32 THEN
+                    (* 全スロットが生きている。回収しても足りない *)
+                    VMSTATUS := 3;
+                    VMERROR := 10;
+                    EXIT;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* まだ順に渡せる *)
+                VMW3677 := VMARRAYSP;
+              END_IF;
+              Z2 := VMW3677 * 52 + 6012;
+              D0Z2 := 0;
+              (* **レジスタへ書くまで守る。** 2 本目の確保が回収を起こしたとき、 *)
+              (* 1 本目はまだどのレジスタからも届かない *)
+              VMW3679 := VMW3677 + 1;
+              (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+              IF VMW3677 = VMARRAYSP THEN
+                VMARRAYSP := VMARRAYSP + 1;
+              END_IF;
+              (* プールの空きスロットを決める *)
+              IF VMARRAYSP >= 32 THEN
+                (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+                (* 空き表から配る。32 なら尽きた印 *)
+                VMW3677 := 32;
+                (* アドレスを載せる Z を 1 本借りる *)
+                VMW3681 := Z6;
+                (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                IF VMW3687 < 32 THEN
+                  FOR VMW3676 := VMW3687 TO 31 DO
+                    (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                    IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                      VMW3677 := VMW3676;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+                (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                VMW3687 := VMW3677 + 1;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                IF VMW3677 >= 32 THEN
+                  (* 空き表も尽きた。**ここで初めて走査する** *)
+                  (* --- 回収 (使い切ったときだけ走る) --- *)
+                  (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+                  VMW3681 := Z6;
+                  VMW3682 := Z7;
+                  (* 印と走査済みを消す *)
+                  FOR VMW3676 := 0 TO 31 DO
+                    Z6 := VMW3676 * 52 + 6012;
+                    D1Z6 := 0;
+                    D2Z6 := 0;
+                  END_FOR;
+                  (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+                  (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+                  FOR VMW3676 := 0 TO 379 DO
+                    IF VMW3676 < 80 THEN
+                      Z7 := VMW3676 * 4 + 4076;
+                    ELSE
+                      Z7 := (VMW3676 - 80) * 4 + 4812;
+                    END_IF;
+                    VMW3678 := D0Z7;
+                    IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                      IF VMW3678 = 9 THEN
+                        (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                        (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                        Z6 := (D1Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 8;
+                          VMW3680 := 1;
+                        END_IF;
+                        Z6 := (D2Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 8;
+                          VMW3680 := 1;
+                        END_IF;
+                      ELSIF VMW3678 = 10 THEN
+                        (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                        IF D1Z7 > 0 THEN
+                          Z6 := (D1Z7 - 1) * 52 + 6012;
+                          IF D1Z6 = 0 THEN
+                            D1Z6 := 10;
+                            VMW3680 := 1;
+                          END_IF;
+                        END_IF;
+                      ELSE
+                        (* 文字列と配列。値がそのままスロット番号 *)
+                        Z6 := (D1Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := VMW3678;
+                          VMW3680 := 1;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_FOR;
+                  (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+                  (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+                  IF VMW3679 > 0 THEN
+                    Z6 := (VMW3679 - 1) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                  (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+                  (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+                  (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+                  (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+                  (* ルート走査で印が付いているので 1 周は回す *)
+                  VMW3680 := 1;
+                  FOR VMW3683 := 0 TO 31 DO
+                    IF VMW3680 <> 0 THEN
+                      VMW3680 := 0;
+                      FOR VMW3676 := 0 TO 31 DO
+                        Z6 := VMW3676 * 52 + 6012;
+                        (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                        VMW3684 := Z6;
+                        VMW3678 := D1Z6;
+                        IF VMW3678 <> 0 THEN
+                          IF D2Z6 = 0 THEN
+                            D2Z6 := 1;
+                            (* 文字列の中身はバイト列。辿らない *)
+                            IF VMW3678 <> 7 THEN
+                              IF VMW3678 = 10 THEN
+                                (* インスタンス変数は容量いっぱい使う *)
+                                VMW3686 := 12;
+                              ELSE
+                                (* 配列は要素数まで *)
+                                VMW3686 := D0Z6;
+                              END_IF;
+                              (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                              (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                              (* プールの外へ印を書きに行くことがある *)
+                              (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                              IF VMW3686 > 0 THEN
+                                VMW3686 := VMW3686 - 1;
+                                (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                                FOR VMW3685 := 0 TO VMW3686 DO
+                                  Z7 := VMW3684 + 4 + VMW3685 * 4;
+                                  VMW3678 := D0Z7;
+                                  IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                    IF VMW3678 = 9 THEN
+                                      (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                      (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                      Z6 := (D1Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 8;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                      Z6 := (D2Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 8;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    ELSIF VMW3678 = 10 THEN
+                                      (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                      IF D1Z7 > 0 THEN
+                                        Z6 := (D1Z7 - 1) * 52 + 6012;
+                                        IF D1Z6 = 0 THEN
+                                          D1Z6 := 10;
+                                          VMW3680 := 1;
+                                        END_IF;
+                                      END_IF;
+                                    ELSE
+                                      (* 文字列と配列。値がそのままスロット番号 *)
+                                      Z6 := (D1Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := VMW3678;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    END_IF;
+                                  END_IF;
+                                END_FOR;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_IF;
+                      END_FOR;
+                    END_IF;
+                  END_FOR;
+                  (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+                  VMW3687 := 0;
+                  (* 借りた Z を返す *)
+                  Z6 := VMW3681;
+                  Z7 := VMW3682;
+                  (* 空き表から配る。32 なら尽きた印 *)
+                  VMW3677 := 32;
+                  (* アドレスを載せる Z を 1 本借りる *)
+                  VMW3681 := Z6;
+                  (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                  IF VMW3687 < 32 THEN
+                    FOR VMW3676 := VMW3687 TO 31 DO
+                      (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                      Z6 := VMW3676 * 52 + 6012;
+                      (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                      IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                        VMW3677 := VMW3676;
+                      END_IF;
+                    END_FOR;
+                  END_IF;
+                  (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                  VMW3687 := VMW3677 + 1;
+                  (* 借りた Z を返す *)
+                  Z6 := VMW3681;
+                  IF VMW3677 >= 32 THEN
+                    (* 全スロットが生きている。回収しても足りない *)
+                    VMSTATUS := 3;
+                    VMERROR := 10;
+                    EXIT;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* まだ順に渡せる *)
+                VMW3677 := VMARRAYSP;
+              END_IF;
+              Z3 := VMW3677 * 52 + 6012;
+              D0Z3 := 0;
+              (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+              IF VMW3677 = VMARRAYSP THEN
+                VMARRAYSP := VMARRAYSP + 1;
+              END_IF;
+              VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 := VMW3679 - 1;   (* 鍵の配列 *)
+              VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 := VMW3677;   (* 値の配列 *)
+              VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 9;
+              (* レジスタから届くようになったので守りを解く *)
+              VMW3679 := 0;
+            ELSE
+              IF VMOPERANDC > 2 THEN
+                (* Array.new が取るのは 0-2 個 *)
+                VMSTATUS := 3;
+                VMERROR := 3;
+                EXIT;
+              END_IF;
+              (* **大きさは R[a+1] (枝の外で載せてある rhs)。** ここで載せ直すと *)
+              (* 「別の枝でアドレスを載せた」で生成器が止まります *)
+              (* 埋める値は R[a+2]。`[]` が使う鍵とは別にします (同じ理由) *)
+              Z5 := 0;   (* 要素数。引数なしは空配列 *)
+              IF VMOPERANDC > 0 THEN
+                IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG <> 4 THEN
+                  VMSTATUS := 3;
+                  VMERROR := 4;
+                  EXIT;
+                END_IF;
+                IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM < 0 THEN
+                  VMSTATUS := 3;
+                  VMERROR := 4;
+                  EXIT;
+                END_IF;
+                IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM > 12 THEN
+                  (* 1 スロットに収まらない大きさ *)
+                  VMSTATUS := 3;
+                  VMERROR := 10;
+                  EXIT;
+                END_IF;
+                Z5 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
+              END_IF;
+              (* プールの空きスロットを決める *)
+              IF VMARRAYSP >= 32 THEN
+                (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+                (* 空き表から配る。32 なら尽きた印 *)
+                VMW3677 := 32;
+                (* アドレスを載せる Z を 1 本借りる *)
+                VMW3681 := Z6;
+                (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                IF VMW3687 < 32 THEN
+                  FOR VMW3676 := VMW3687 TO 31 DO
+                    (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                    IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                      VMW3677 := VMW3676;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+                (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                VMW3687 := VMW3677 + 1;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                IF VMW3677 >= 32 THEN
+                  (* 空き表も尽きた。**ここで初めて走査する** *)
+                  (* --- 回収 (使い切ったときだけ走る) --- *)
+                  (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+                  VMW3681 := Z6;
+                  VMW3682 := Z7;
+                  (* 印と走査済みを消す *)
+                  FOR VMW3676 := 0 TO 31 DO
+                    Z6 := VMW3676 * 52 + 6012;
+                    D1Z6 := 0;
+                    D2Z6 := 0;
+                  END_FOR;
+                  (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+                  (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+                  FOR VMW3676 := 0 TO 379 DO
+                    IF VMW3676 < 80 THEN
+                      Z7 := VMW3676 * 4 + 4076;
+                    ELSE
+                      Z7 := (VMW3676 - 80) * 4 + 4812;
+                    END_IF;
+                    VMW3678 := D0Z7;
+                    IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                      IF VMW3678 = 9 THEN
+                        (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                        (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                        Z6 := (D1Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 8;
+                          VMW3680 := 1;
+                        END_IF;
+                        Z6 := (D2Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 8;
+                          VMW3680 := 1;
+                        END_IF;
+                      ELSIF VMW3678 = 10 THEN
+                        (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                        IF D1Z7 > 0 THEN
+                          Z6 := (D1Z7 - 1) * 52 + 6012;
+                          IF D1Z6 = 0 THEN
+                            D1Z6 := 10;
+                            VMW3680 := 1;
+                          END_IF;
+                        END_IF;
+                      ELSE
+                        (* 文字列と配列。値がそのままスロット番号 *)
+                        Z6 := (D1Z7) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := VMW3678;
+                          VMW3680 := 1;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_FOR;
+                  (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+                  (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+                  IF VMW3679 > 0 THEN
+                    Z6 := (VMW3679 - 1) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 8;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                  (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+                  (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+                  (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+                  (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+                  (* ルート走査で印が付いているので 1 周は回す *)
+                  VMW3680 := 1;
+                  FOR VMW3683 := 0 TO 31 DO
+                    IF VMW3680 <> 0 THEN
+                      VMW3680 := 0;
+                      FOR VMW3676 := 0 TO 31 DO
+                        Z6 := VMW3676 * 52 + 6012;
+                        (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                        VMW3684 := Z6;
+                        VMW3678 := D1Z6;
+                        IF VMW3678 <> 0 THEN
+                          IF D2Z6 = 0 THEN
+                            D2Z6 := 1;
+                            (* 文字列の中身はバイト列。辿らない *)
+                            IF VMW3678 <> 7 THEN
+                              IF VMW3678 = 10 THEN
+                                (* インスタンス変数は容量いっぱい使う *)
+                                VMW3686 := 12;
+                              ELSE
+                                (* 配列は要素数まで *)
+                                VMW3686 := D0Z6;
+                              END_IF;
+                              (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                              (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                              (* プールの外へ印を書きに行くことがある *)
+                              (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                              IF VMW3686 > 0 THEN
+                                VMW3686 := VMW3686 - 1;
+                                (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                                FOR VMW3685 := 0 TO VMW3686 DO
+                                  Z7 := VMW3684 + 4 + VMW3685 * 4;
+                                  VMW3678 := D0Z7;
+                                  IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                    IF VMW3678 = 9 THEN
+                                      (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                      (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                      Z6 := (D1Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 8;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                      Z6 := (D2Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 8;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    ELSIF VMW3678 = 10 THEN
+                                      (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                      IF D1Z7 > 0 THEN
+                                        Z6 := (D1Z7 - 1) * 52 + 6012;
+                                        IF D1Z6 = 0 THEN
+                                          D1Z6 := 10;
+                                          VMW3680 := 1;
+                                        END_IF;
+                                      END_IF;
+                                    ELSE
+                                      (* 文字列と配列。値がそのままスロット番号 *)
+                                      Z6 := (D1Z7) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := VMW3678;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    END_IF;
+                                  END_IF;
+                                END_FOR;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_IF;
+                      END_FOR;
+                    END_IF;
+                  END_FOR;
+                  (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+                  VMW3687 := 0;
+                  (* 借りた Z を返す *)
+                  Z6 := VMW3681;
+                  Z7 := VMW3682;
+                  (* 空き表から配る。32 なら尽きた印 *)
+                  VMW3677 := 32;
+                  (* アドレスを載せる Z を 1 本借りる *)
+                  VMW3681 := Z6;
+                  (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                  IF VMW3687 < 32 THEN
+                    FOR VMW3676 := VMW3687 TO 31 DO
+                      (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                      Z6 := VMW3676 * 52 + 6012;
+                      (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                      IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                        VMW3677 := VMW3676;
+                      END_IF;
+                    END_FOR;
+                  END_IF;
+                  (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                  VMW3687 := VMW3677 + 1;
+                  (* 借りた Z を返す *)
+                  Z6 := VMW3681;
+                  IF VMW3677 >= 32 THEN
+                    (* 全スロットが生きている。回収しても足りない *)
+                    VMSTATUS := 3;
+                    VMERROR := 10;
+                    EXIT;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* まだ順に渡せる *)
+                VMW3677 := VMARRAYSP;
+              END_IF;
+              Z4 := VMW3677 * 52 + 6012;
+              D0Z4 := Z5;
+              (* 要素を埋める。引数が 2 つなら R[a+2]、1 つなら nil *)
+              (* 要素数 0 では 1 つも見ない (0 - 1 が 65535 になるのも避ける) *)
+              IF Z5 > 0 THEN
+                Z6 := Z5 - 1;
+                FOR Z7 := 0 TO Z6 DO
+                  Z8 := Z7 * 4 + Z4 + 4;
+                  IF VMOPERANDC = 2 THEN
+                    VMSLOT[(Z8 - 4000) / 4].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA + 2].SLNUM;
+                    VMSLOT[(Z8 - 4000) / 4].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA + 2].SLTAG;
+                  ELSE
+                    VMSLOT[(Z8 - 4000) / 4].SLNUM := 0;
+                    VMSLOT[(Z8 - 4000) / 4].SLTAG := 1;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
+              VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 8;
+              (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+              IF VMW3677 = VMARRAYSP THEN
+                VMARRAYSP := VMARRAYSP + 1;
+              END_IF;
+            END_IF;
+          ELSE
+            (* クラス番号を控える。R[a] はオブジェクトで上書きする *)
+            Z8 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+            (* プールの空きスロットを決める *)
+            IF VMARRAYSP >= 32 THEN
+              (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+              (* 空き表から配る。32 なら尽きた印 *)
+              VMW3677 := 32;
+              (* アドレスを載せる Z を 1 本借りる *)
+              VMW3681 := Z6;
+              (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+              IF VMW3687 < 32 THEN
+                FOR VMW3676 := VMW3687 TO 31 DO
+                  (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                  IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                    VMW3677 := VMW3676;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+              VMW3687 := VMW3677 + 1;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              IF VMW3677 >= 32 THEN
+                (* 空き表も尽きた。**ここで初めて走査する** *)
+                (* --- 回収 (使い切ったときだけ走る) --- *)
+                (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+                VMW3681 := Z6;
+                VMW3682 := Z7;
+                (* 印と走査済みを消す *)
+                FOR VMW3676 := 0 TO 31 DO
+                  Z6 := VMW3676 * 52 + 6012;
+                  D1Z6 := 0;
+                  D2Z6 := 0;
+                END_FOR;
+                (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+                (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+                FOR VMW3676 := 0 TO 379 DO
+                  IF VMW3676 < 80 THEN
+                    Z7 := VMW3676 * 4 + 4076;
+                  ELSE
+                    Z7 := (VMW3676 - 80) * 4 + 4812;
+                  END_IF;
+                  VMW3678 := D0Z7;
+                  IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                    IF VMW3678 = 9 THEN
+                      (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                      (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                      Z6 := (D2Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                    ELSIF VMW3678 = 10 THEN
+                      (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                      IF D1Z7 > 0 THEN
+                        Z6 := (D1Z7 - 1) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 10;
+                          VMW3680 := 1;
+                        END_IF;
+                      END_IF;
+                    ELSE
+                      (* 文字列と配列。値がそのままスロット番号 *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := VMW3678;
+                        VMW3680 := 1;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_FOR;
+                (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+                (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+                IF VMW3679 > 0 THEN
+                  Z6 := (VMW3679 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+                (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+                (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+                (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+                (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+                (* ルート走査で印が付いているので 1 周は回す *)
+                VMW3680 := 1;
+                FOR VMW3683 := 0 TO 31 DO
+                  IF VMW3680 <> 0 THEN
+                    VMW3680 := 0;
+                    FOR VMW3676 := 0 TO 31 DO
+                      Z6 := VMW3676 * 52 + 6012;
+                      (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                      VMW3684 := Z6;
+                      VMW3678 := D1Z6;
+                      IF VMW3678 <> 0 THEN
+                        IF D2Z6 = 0 THEN
+                          D2Z6 := 1;
+                          (* 文字列の中身はバイト列。辿らない *)
+                          IF VMW3678 <> 7 THEN
+                            IF VMW3678 = 10 THEN
+                              (* インスタンス変数は容量いっぱい使う *)
+                              VMW3686 := 12;
+                            ELSE
+                              (* 配列は要素数まで *)
+                              VMW3686 := D0Z6;
+                            END_IF;
+                            (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                            (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                            (* プールの外へ印を書きに行くことがある *)
+                            (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                            IF VMW3686 > 0 THEN
+                              VMW3686 := VMW3686 - 1;
+                              (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                              FOR VMW3685 := 0 TO VMW3686 DO
+                                Z7 := VMW3684 + 4 + VMW3685 * 4;
+                                VMW3678 := D0Z7;
+                                IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                  IF VMW3678 = 9 THEN
+                                    (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                    (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                    Z6 := (D2Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  ELSIF VMW3678 = 10 THEN
+                                    (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                    IF D1Z7 > 0 THEN
+                                      Z6 := (D1Z7 - 1) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 10;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    END_IF;
+                                  ELSE
+                                    (* 文字列と配列。値がそのままスロット番号 *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := VMW3678;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  END_IF;
+                                END_IF;
+                              END_FOR;
+                            END_IF;
+                          END_IF;
+                        END_IF;
+                      END_IF;
+                    END_FOR;
+                  END_IF;
+                END_FOR;
+                (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+                VMW3687 := 0;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                Z7 := VMW3682;
+                (* 空き表から配る。32 なら尽きた印 *)
+                VMW3677 := 32;
+                (* アドレスを載せる Z を 1 本借りる *)
+                VMW3681 := Z6;
+                (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                IF VMW3687 < 32 THEN
+                  FOR VMW3676 := VMW3687 TO 31 DO
+                    (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                    IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                      VMW3677 := VMW3676;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+                (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                VMW3687 := VMW3677 + 1;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                IF VMW3677 >= 32 THEN
+                  (* 全スロットが生きている。回収しても足りない *)
+                  VMSTATUS := 3;
+                  VMERROR := 10;
+                  EXIT;
+                END_IF;
+              END_IF;
+            ELSE
+              (* まだ順に渡せる *)
+              VMW3677 := VMARRAYSP;
+            END_IF;
+            Z3 := VMW3677 * 52 + 6012;
+            D0Z3 := Z8;   (* クラス番号 *)
+            (* インスタンス変数は未代入 (TT_EMPTY) から始める *)
+            Z4 := Z3 + 4;
+            Z5 := Z4 + 47;
+            FOR Z6 := Z4 TO Z5 DO
+              D0Z6 := 0;
+            END_FOR;
+            (* **値は スロット + 1。** 0 は main なのでスロット 0 と区別が付かない *)
+            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677) + 1;   (* スロット番号 + 1 *)
+            VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 10;
+            (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+            IF VMW3677 = VMARRAYSP THEN
+              VMARRAYSP := VMARRAYSP + 1;
+            END_IF;
+            (* initialize があれば呼ぶ。名前の ID はホストが load で書いている *)
+            IF VMINITMETHODID <> 0 THEN
+              Z3 := Z8 * 32 + VMINITMETHODID + 556 + Z9;
+              Z5 := D0Z3;   (* initialize の irep *)
+              IF Z5 <> 0 THEN
+                IF VMFRAMESP >= 16 THEN
+                  (* 呼び出しが深すぎる。PLC はメモリ固定なので上限で止めるしかない *)
+                  VMSTATUS := 3;
+                  VMERROR := 5;
+                  EXIT;
+                END_IF;
+                (* 戻り先を積む *)
+                Z3 := VMFRAMESP * 10 + 396 + Z9;
+                D0Z3 := VMPC;
+                D1Z3 := VMCURIREP;
+                D2Z3 := VMREGBASE;
+                D4Z3 := -1;
+                D5Z3 := 5;
+                (* レジスタ窓をずらす。呼ばれた側の R[0] が呼んだ側の R[a] *)
+                VMREGBASE := VMREGBASE + VMOPERANDA * 4;
+                D3Z3 := VMREGBASE;   (* このフレームの窓 (OP_GETUPVAR が見る) *)
+                VMFRAMESP := VMFRAMESP + 1;
+                VMCALLARGC := VMOPERANDC;
+                VMCURIREP := Z5;
+                (* IREP テーブルから実行中の irep の情報を写す *)
+                Z1 := Z5 * 8 + VMIREPTABLE;
+                VMCURBYTECODE := ZR0Z1;
+                VMBYTECODELEN := ZR1Z1;
+                VMCURPOOL := ZR2Z1;
+                VMCURSYMBOLS := ZR3Z1;
+                VMNREGS := ZR4Z1;
+                (* レジスタ窓が領域からはみ出さないこと *)
+                VMTEMP32 := VMREGBASE + VMNREGS * 4;
+                IF VMTEMP32 > 396 THEN
+                  VMSTATUS := 3;
+                  VMERROR := 5;
+                  EXIT;
+                END_IF;
+                VMPC := 0;
+              END_IF;
+            END_IF;
+          END_IF;
+        ELSIF Z5 >= 29 THEN
+          (* any? / all? / none? *)
+          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 9 THEN
+            (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
+            Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+            Z4 := Z4 * 52 + 6012;
+            VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
+            (* 組は常に真。打ち切る値が真の側だけ、空かどうかで分かれる *)
+            IF Z5 = 29 THEN
+              (* any?: 1 組でもあれば true、空なら false *)
+              IF VMTEMP32BL = 0 THEN
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 2;
+              ELSE
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
+              END_IF;
+            END_IF;
+            IF Z5 = 30 THEN
+              (* all?: 組は真なので打ち切らない。常に true *)
+              VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+              VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
+            END_IF;
+            IF Z5 = 31 THEN
+              (* none?: 1 組でもあれば false、空なら true *)
+              IF VMTEMP32BL = 0 THEN
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
+              ELSE
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 2;
+              END_IF;
+            END_IF;
+          ELSE
+            (* 配列は中身を 1 つずつ見ます。**恒等ブロックを渡したものとして** *)
+            (* 反復に入れるので、フレームも判定もブロック付きと同じ道です *)
+            (* スロットの見出し。R[a] を書き換える前に読む *)
+            Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
+            Z4 := Z4 * 52 + 6012;
+            VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
+            (* 0 から 要素数-1 まで (iteration_range のコレクションの枝と同じ) *)
+            VMTEMP32L := 0;
+            VMTEMP32BL := VMTEMP32BL - 1;
+            IF VMTEMP32L <= VMTEMP32BL THEN
+              IF VMFRAMESP >= 16 THEN
+                (* 呼び出しが深すぎる。PLC はメモリ固定なので上限で止めるしかない *)
+                VMSTATUS := 3;
+                VMERROR := 5;
+                EXIT;
+              END_IF;
+              (* 戻り先を積む *)
+              Z3 := VMFRAMESP * 10 + 396 + Z9;
+              D0Z3 := VMPC;
+              D1Z3 := VMCURIREP;
+              D2Z3 := VMREGBASE;
+              D4Z3 := -1;
+              D5Z3 := 1;
+              (* レジスタ窓をずらす。呼ばれた側の R[0] が呼んだ側の R[a] *)
+              VMREGBASE := VMREGBASE + VMOPERANDA * 4;
+              D3Z3 := VMREGBASE;   (* このフレームの窓 (OP_GETUPVAR が見る) *)
+              VMFRAMESP := VMFRAMESP + 1;
+              (* **述語は渡す値を種別で分けません。** R[0] の型タグで決まるので、 *)
+              (* 種別が持つのは「ブロックの値をどう使うか」だけです *)
+              IF Z5 = 29 THEN
+                D5Z3 := 6;
+              END_IF;
+              IF Z5 = 30 THEN
+                D5Z3 := 7;
+              END_IF;
+              IF Z5 = 31 THEN
+                D5Z3 := 8;
+              END_IF;
+              (* **恒等ブロックは最後の irep です。** 中身は `OP_RETURN R[1]` の *)
+              (* 2 バイトだけで、ホストがブロック無しの述語を見つけたときだけ *)
+              (* 足します (irep を 1 枠使うので、使わないプログラムでは出ません) *)
+              Z6 := VMNUMIREPS - 1;   (* 本体の irep *)
+              Z7 := -1;   (* 定義元は無い *)
+              (* 反復の状態と定義元をフレームに書く (Z3 は push_frame が指したまま) *)
+              D4Z3 := Z7;
+              D6Z3 := VMTEMP32;
+              D7Z3 := VMTEMP32HI;
+              D8Z3 := VMTEMP32B;
+              D9Z3 := VMTEMP32BHI;
+              (* 渡す値と引数の数はどちらもフレームの種別で決まる。まとめて書く *)
+              Z2 := 4 + VMREGBASE + 4000;
+              IF D5Z3 = 4 THEN
+                (* loop はブロックに何も渡さない。**引数の数だけ書く。** *)
+                (* Ruby の loop { |i| } も i は nil で、ここでは未代入のまま *)
+                VMCALLARGC := 0;
+              ELSIF D5Z3 = 1 THEN
+                (* times / upto は添字を渡す *)
+                VMSLOT[(Z2 - 4000) / 4].SLNUM := VMTEMP32L;
+                VMSLOT[(Z2 - 4000) / 4].SLTAG := 4;
+                VMCALLARGC := 1;
+              ELSIF D5Z3 = 9 THEN
+                (* **Array.new も添字です。** R[0] が配列なので、下のコレクションの *)
+                (* 枝に落ちると要素を渡してしまいます。種別で見分けます *)
+                (* **旗を立てて 1 つの枝にまとめられません。** Z6 には移り先の irep が *)
+                (* 載っていて、空いている Z が無いためです (3 行なので分けた方が安い) *)
+                VMSLOT[(Z2 - 4000) / 4].SLNUM := VMTEMP32L;
+                VMSLOT[(Z2 - 4000) / 4].SLTAG := 4;
+                VMCALLARGC := 1;
+              ELSE
+                (* **残りはコレクションの反復です** (each / any? / all? / none?)。 *)
+                (* 渡す値は種別ではなく **R[0] (レシーバ) の型タグ**で決まります。 *)
+                (* 述語は配列とハッシュで種別を分けていないためです *)
+                Z4 := 0 + VMREGBASE + 4000;   (* 窓をずらした後の R[0] がレシーバ *)
+                IF VMSLOT[(Z4 - 4000) / 4].SLTAG = 9 THEN
+                  (* ハッシュは鍵と値を渡す *)
+                  Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW0;   (* スロット番号 *)
+                  Z7 := Z7 * 52 + 6012;
+                  Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+                  Z5 := Z5 * 4 + Z7 + 4;
+                  VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+                  VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+                  Z2 := 2 * 4 + VMREGBASE + 4000;   (* R[2] に値 *)
+                  Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW1;   (* スロット番号 *)
+                  Z7 := Z7 * 52 + 6012;
+                  Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+                  Z5 := Z5 * 4 + Z7 + 4;
+                  VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+                  VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+                  VMCALLARGC := 2;
+                ELSE
+                  (* 配列はその位置の要素を渡す *)
+                  (* **スロット番号は 2 つ目のスクラッチへ。** 1 つ目には反復の添字が *)
+                  (* 載っていて、これから要素の位置を出すのに使う *)
+                  VMTEMP32B := D1Z4;
+                  VMTEMP32BHI := D2Z4;
+                  Z7 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));   (* スロット番号 *)
+                  Z7 := Z7 * 52 + 6012;
+                  Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+                  Z5 := Z5 * 4 + Z7 + 4;
+                  VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+                  VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+                  VMCALLARGC := 1;
+                END_IF;
+              END_IF;
+              VMCURIREP := Z6;
+              (* IREP テーブルから実行中の irep の情報を写す *)
+              Z1 := Z6 * 8 + VMIREPTABLE;
+              VMCURBYTECODE := ZR0Z1;
+              VMBYTECODELEN := ZR1Z1;
+              VMCURPOOL := ZR2Z1;
+              VMCURSYMBOLS := ZR3Z1;
+              VMNREGS := ZR4Z1;
+              (* レジスタ窓が領域からはみ出さないこと *)
+              VMTEMP32 := VMREGBASE + VMNREGS * 4;
+              IF VMTEMP32 > 396 THEN
+                VMSTATUS := 3;
+                VMERROR := 5;
+                EXIT;
+              END_IF;
+              VMPC := 0;
+            ELSE
+              (* 空の配列。1 回も回らないのでここで答えが決まる *)
+              IF Z5 = 29 THEN
+                (* any?: 空なら false *)
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 2;
+              END_IF;
+              IF Z5 = 30 THEN
+                (* all?: 空なら true *)
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
+              END_IF;
+              IF Z5 = 31 THEN
+                (* none?: 空なら true *)
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+                VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
+              END_IF;
+            END_IF;
           END_IF;
         ELSE
           (* 未対応のメソッド (ブロックを取るメソッドをブロック無しで呼んだ場合も含む) *)
@@ -4439,7 +6856,20 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           VMERROR := 3;
           EXIT;
         END_IF;
-        Z3 := Z6 + 552 + Z9;
+        (* 探索の行。レシーバのクラス (main は 0 行目) *)
+        Z7 := 0;
+        IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 13 THEN
+          Z7 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+        END_IF;
+        IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 10 THEN
+          (* オブジェクトは見出しのクラス番号。値は スロット + 1 (0 は main) *)
+          IF VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 <> 0 THEN
+            Z7 := (VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 - 1) * 52 + 6012;
+            Z7 := D0Z7;
+          END_IF;
+        END_IF;
+        Z7 := Z7 * 32;
+        Z3 := Z7 + Z6 + 556 + Z9;
         Z5 := D0Z3;   (* 本体の irep 番号 *)
         IF Z5 = 0 THEN
           (* まだ def が実行されていない *)
@@ -4454,7 +6884,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           EXIT;
         END_IF;
         (* 戻り先を積む *)
-        Z3 := VMFRAMESP * 10 + 392 + Z9;
+        Z3 := VMFRAMESP * 10 + 396 + Z9;
         D0Z3 := VMPC;
         D1Z3 := VMCURIREP;
         D2Z3 := VMREGBASE;
@@ -4475,7 +6905,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         VMNREGS := ZR4Z1;
         (* レジスタ窓が領域からはみ出さないこと *)
         VMTEMP32 := VMREGBASE + VMNREGS * 4;
-        IF VMTEMP32 > 392 THEN
+        IF VMTEMP32 > 396 THEN
           VMSTATUS := 3;
           VMERROR := 5;
           EXIT;
@@ -4489,8 +6919,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
       VMOPERANDC := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       (* シンボル表参照 (4ワード/エントリ) *)
       Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
       Z5 := ZR0Z3;   (* メソッド番号 *)
@@ -4517,64 +6955,59 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       IF Z5 = 27 THEN
         Z6 := 1;
       END_IF;
+      IF Z5 = 29 THEN
+        Z6 := 1;
+      END_IF;
+      IF Z5 = 30 THEN
+        Z6 := 1;
+      END_IF;
+      IF Z5 = 31 THEN
+        Z6 := 1;
+      END_IF;
+      IF Z5 = 28 THEN
+        Z6 := 1;
+      END_IF;
       IF Z6 = 0 THEN
         (* ブロックを取らないメソッドにブロックを渡した *)
         VMSTATUS := 3;
         VMERROR := 3;
         EXIT;
       END_IF;
-      IF VMOPERANDC <> Z8 THEN
-        VMSTATUS := 3;
-        VMERROR := 3;
-        EXIT;
+      (* **new だけ引数の数を突き合わせません** (ブロック無しと同じ理由) *)
+      IF Z5 <> 28 THEN
+        IF VMOPERANDC <> Z8 THEN
+          VMSTATUS := 3;
+          VMERROR := 3;
+          EXIT;
+        END_IF;
       END_IF;
       (* メソッド番号の区分ごとにレシーバのタグの範囲を見る (METHOD_RECEIVER_GROUPS) *)
       (* 3 未満 (!= と !) はどの型でも呼べる *)
       IF Z5 >= 3 THEN
         IF Z5 <= 17 THEN
           (* 数値 (タグ 4-5) *)
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4 THEN
-            VMSTATUS := 3;
-            VMERROR := 4;
-            EXIT;
-          END_IF;
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 5 THEN
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 5) THEN
             VMSTATUS := 3;
             VMERROR := 4;
             EXIT;
           END_IF;
         ELSIF Z5 <= 19 THEN
           (* 文字列・配列・ハッシュ (タグ 7-9) *)
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 7 THEN
-            VMSTATUS := 3;
-            VMERROR := 4;
-            EXIT;
-          END_IF;
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9 THEN
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 7) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
             VMSTATUS := 3;
             VMERROR := 4;
             EXIT;
           END_IF;
         ELSIF Z5 <= 20 THEN
           (* 整数・文字列・配列 (タグ 4-8) *)
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4 THEN
-            VMSTATUS := 3;
-            VMERROR := 4;
-            EXIT;
-          END_IF;
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 8 THEN
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 4) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 8) THEN
             VMSTATUS := 3;
             VMERROR := 4;
             EXIT;
           END_IF;
         ELSIF Z5 <= 21 THEN
           (* 配列・ハッシュ (タグ 8-9) *)
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8 THEN
-            VMSTATUS := 3;
-            VMERROR := 4;
-            EXIT;
-          END_IF;
-          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9 THEN
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
             VMSTATUS := 3;
             VMERROR := 4;
             EXIT;
@@ -4600,9 +7033,23 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             VMERROR := 4;
             EXIT;
           END_IF;
-        ELSE
+        ELSIF Z5 <= 27 THEN
           (* self (タグ 10) *)
           IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <> 10 THEN
+            VMSTATUS := 3;
+            VMERROR := 4;
+            EXIT;
+          END_IF;
+        ELSIF Z5 <= 28 THEN
+          (* クラス (タグ 13-14) *)
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 13) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 14) THEN
+            VMSTATUS := 3;
+            VMERROR := 4;
+            EXIT;
+          END_IF;
+        ELSE
+          (* 配列・ハッシュ (タグ 8-9) *)
+          IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
             VMSTATUS := 3;
             VMERROR := 4;
             EXIT;
@@ -4623,23 +7070,258 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         (* n.times は 0 から n-1 まで *)
         VMTEMP32L := 0;
         VMTEMP32BL := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM - 1;
-      ELSIF Z5 = 21 THEN
-        (* a.each / h.each は 0 から要素数-1 まで *)
-        (* ハッシュは組の数。どちらも Z5 (メソッド番号) を壊さない方で読む *)
-        IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 9 THEN
-          (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
-          Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
-          Z4 := Z4 * 52 + 5816;
-          VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
-        ELSE
-          (* スロットの見出し。R[a] を書き換える前に読む *)
-          Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-          Z4 := Z4 * 52 + 5816;
-          VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
+      ELSIF Z5 = 28 THEN
+        IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <> 14 THEN
+          VMSTATUS := 3;
+          VMERROR := 4;
+          EXIT;
         END_IF;
+        IF VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 <> 1 THEN
+          VMSTATUS := 3;
+          VMERROR := 4;
+          EXIT;
+        END_IF;
+        (* **鍵は upto と分けます。** 同じ鍵だと「別の枝でアドレスを載せた」 *)
+        (* で生成器が止まります (どちらも R[a+1] を見る別の枝) *)
+        IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG <> 4 THEN
+          VMSTATUS := 3;
+          VMERROR := 4;
+          EXIT;
+        END_IF;
+        IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM < 0 THEN
+          VMSTATUS := 3;
+          VMERROR := 4;
+          EXIT;
+        END_IF;
+        IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM > 12 THEN
+          (* 1 スロットに収まらない大きさ *)
+          VMSTATUS := 3;
+          VMERROR := 10;
+          EXIT;
+        END_IF;
+        (* **要素数は Z8 に置きます。** Z5 はメソッド番号で、 *)
+        (* この後の enter_iteration が種別を決めるのに読みます *)
+        Z8 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));   (* 要素数 *)
+        (* プールの空きスロットを決める *)
+        IF VMARRAYSP >= 32 THEN
+          (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+          (* 空き表から配る。32 なら尽きた印 *)
+          VMW3677 := 32;
+          (* アドレスを載せる Z を 1 本借りる *)
+          VMW3681 := Z6;
+          (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+          IF VMW3687 < 32 THEN
+            FOR VMW3676 := VMW3687 TO 31 DO
+              (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+              Z6 := VMW3676 * 52 + 6012;
+              (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+              IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                VMW3677 := VMW3676;
+              END_IF;
+            END_FOR;
+          END_IF;
+          (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+          VMW3687 := VMW3677 + 1;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          IF VMW3677 >= 32 THEN
+            (* 空き表も尽きた。**ここで初めて走査する** *)
+            (* --- 回収 (使い切ったときだけ走る) --- *)
+            (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+            VMW3681 := Z6;
+            VMW3682 := Z7;
+            (* 印と走査済みを消す *)
+            FOR VMW3676 := 0 TO 31 DO
+              Z6 := VMW3676 * 52 + 6012;
+              D1Z6 := 0;
+              D2Z6 := 0;
+            END_FOR;
+            (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+            (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+            FOR VMW3676 := 0 TO 379 DO
+              IF VMW3676 < 80 THEN
+                Z7 := VMW3676 * 4 + 4076;
+              ELSE
+                Z7 := (VMW3676 - 80) * 4 + 4812;
+              END_IF;
+              VMW3678 := D0Z7;
+              IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                IF VMW3678 = 9 THEN
+                  (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                  (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                  Z6 := (D1Z7) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                  Z6 := (D2Z7) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                ELSIF VMW3678 = 10 THEN
+                  (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                  IF D1Z7 > 0 THEN
+                    Z6 := (D1Z7 - 1) * 52 + 6012;
+                    IF D1Z6 = 0 THEN
+                      D1Z6 := 10;
+                      VMW3680 := 1;
+                    END_IF;
+                  END_IF;
+                ELSE
+                  (* 文字列と配列。値がそのままスロット番号 *)
+                  Z6 := (D1Z7) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := VMW3678;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+              END_IF;
+            END_FOR;
+            (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+            (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+            IF VMW3679 > 0 THEN
+              Z6 := (VMW3679 - 1) * 52 + 6012;
+              IF D1Z6 = 0 THEN
+                D1Z6 := 8;
+                VMW3680 := 1;
+              END_IF;
+            END_IF;
+            (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+            (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+            (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+            (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+            (* ルート走査で印が付いているので 1 周は回す *)
+            VMW3680 := 1;
+            FOR VMW3683 := 0 TO 31 DO
+              IF VMW3680 <> 0 THEN
+                VMW3680 := 0;
+                FOR VMW3676 := 0 TO 31 DO
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                  VMW3684 := Z6;
+                  VMW3678 := D1Z6;
+                  IF VMW3678 <> 0 THEN
+                    IF D2Z6 = 0 THEN
+                      D2Z6 := 1;
+                      (* 文字列の中身はバイト列。辿らない *)
+                      IF VMW3678 <> 7 THEN
+                        IF VMW3678 = 10 THEN
+                          (* インスタンス変数は容量いっぱい使う *)
+                          VMW3686 := 12;
+                        ELSE
+                          (* 配列は要素数まで *)
+                          VMW3686 := D0Z6;
+                        END_IF;
+                        (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                        (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                        (* プールの外へ印を書きに行くことがある *)
+                        (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                        IF VMW3686 > 0 THEN
+                          VMW3686 := VMW3686 - 1;
+                          (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                          FOR VMW3685 := 0 TO VMW3686 DO
+                            Z7 := VMW3684 + 4 + VMW3685 * 4;
+                            VMW3678 := D0Z7;
+                            IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                              IF VMW3678 = 9 THEN
+                                (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                Z6 := (D1Z7) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 8;
+                                  VMW3680 := 1;
+                                END_IF;
+                                Z6 := (D2Z7) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 8;
+                                  VMW3680 := 1;
+                                END_IF;
+                              ELSIF VMW3678 = 10 THEN
+                                (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                IF D1Z7 > 0 THEN
+                                  Z6 := (D1Z7 - 1) * 52 + 6012;
+                                  IF D1Z6 = 0 THEN
+                                    D1Z6 := 10;
+                                    VMW3680 := 1;
+                                  END_IF;
+                                END_IF;
+                              ELSE
+                                (* 文字列と配列。値がそのままスロット番号 *)
+                                Z6 := (D1Z7) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := VMW3678;
+                                  VMW3680 := 1;
+                                END_IF;
+                              END_IF;
+                            END_IF;
+                          END_FOR;
+                        END_IF;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_FOR;
+              END_IF;
+            END_FOR;
+            (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+            VMW3687 := 0;
+            (* 借りた Z を返す *)
+            Z6 := VMW3681;
+            Z7 := VMW3682;
+            (* 空き表から配る。32 なら尽きた印 *)
+            VMW3677 := 32;
+            (* アドレスを載せる Z を 1 本借りる *)
+            VMW3681 := Z6;
+            (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+            IF VMW3687 < 32 THEN
+              FOR VMW3676 := VMW3687 TO 31 DO
+                (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                Z6 := VMW3676 * 52 + 6012;
+                (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                  VMW3677 := VMW3676;
+                END_IF;
+              END_FOR;
+            END_IF;
+            (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+            VMW3687 := VMW3677 + 1;
+            (* 借りた Z を返す *)
+            Z6 := VMW3681;
+            IF VMW3677 >= 32 THEN
+              (* 全スロットが生きている。回収しても足りない *)
+              VMSTATUS := 3;
+              VMERROR := 10;
+              EXIT;
+            END_IF;
+          END_IF;
+        ELSE
+          (* まだ順に渡せる *)
+          VMW3677 := VMARRAYSP;
+        END_IF;
+        Z4 := VMW3677 * 52 + 6012;
+        D0Z4 := Z8;
+        (* **先に nil で埋めます。** ブロックが途中で break しても、 *)
+        (* 書いていない要素を値スロットとして読まれないようにするため *)
+        IF Z8 > 0 THEN
+          Z6 := Z8 - 1;
+          FOR Z7 := 0 TO Z6 DO
+            Z1 := Z7 * 4 + Z4 + 4;
+            VMSLOT[(Z1 - 4000) / 4].SLNUM := 0;
+            VMSLOT[(Z1 - 4000) / 4].SLTAG := 1;
+          END_FOR;
+        END_IF;
+        (* **R[a] を配列で潰します。** これが呼び出しの値になり、 *)
+        (* 反復の間は R[0] として書き込む先を引くのにも使います *)
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 8;
+        (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+        IF VMW3677 = VMARRAYSP THEN
+          VMARRAYSP := VMARRAYSP + 1;
+        END_IF;
+        (* 0 から 要素数-1 まで。0 個なら 1 回も回らない *)
         VMTEMP32L := 0;
-        VMTEMP32BL := VMTEMP32BL - 1;
-      ELSE
+        VMTEMP32BL := INT_TO_DINT(Z8) - 1;
+      ELSIF Z5 = 12 THEN
         (* a.upto(b) は a から b まで *)
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG <> 4 THEN
           VMSTATUS := 3;
@@ -4648,6 +7330,23 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         END_IF;
         VMTEMP32L := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
         VMTEMP32BL := VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM;
+      ELSE
+        (* **残りはコレクションの反復です** (each / any? / all? / none?)。 *)
+        (* 0 から要素数-1 まで回り、数え方はどれも同じ *)
+        (* ハッシュは組の数。どちらも Z5 (メソッド番号) を壊さない方で読む *)
+        IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 9 THEN
+          (* 鍵の配列の見出し。R[a] を書き換える前に読む *)
+          Z4 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+          Z4 := Z4 * 52 + 6012;
+          VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 組の数 *)
+        ELSE
+          (* スロットの見出し。R[a] を書き換える前に読む *)
+          Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
+          Z4 := Z4 * 52 + 6012;
+          VMTEMP32BL := INT_TO_DINT(D0Z4);   (* 要素数 *)
+        END_IF;
+        VMTEMP32L := 0;
+        VMTEMP32BL := VMTEMP32BL - 1;
       END_IF;
       IF VMTEMP32L <= VMTEMP32BL THEN
         IF VMFRAMESP >= 16 THEN
@@ -4657,7 +7356,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           EXIT;
         END_IF;
         (* 戻り先を積む *)
-        Z3 := VMFRAMESP * 10 + 392 + Z9;
+        Z3 := VMFRAMESP * 10 + 396 + Z9;
         D0Z3 := VMPC;
         D1Z3 := VMCURIREP;
         D2Z3 := VMREGBASE;
@@ -4681,6 +7380,21 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           (* loop は上限が無く、ブロックに渡す値も無い *)
           D5Z3 := 4;
         END_IF;
+        (* **述語は渡す値を種別で分けません。** R[0] の型タグで決まるので、 *)
+        (* 種別が持つのは「ブロックの値をどう使うか」だけです *)
+        IF Z5 = 29 THEN
+          D5Z3 := 6;
+        END_IF;
+        IF Z5 = 30 THEN
+          D5Z3 := 7;
+        END_IF;
+        IF Z5 = 31 THEN
+          D5Z3 := 8;
+        END_IF;
+        IF Z5 = 28 THEN
+          (* Array.new はブロックの値を要素へ書く。渡すのは添字 *)
+          D5Z3 := 9;
+        END_IF;
         (* 窓をずらした後、ブロックは R[引数の数 + 1] にある *)
         Z2 := (VMOPERANDC + 1) * 4 + VMREGBASE + 4000;
         Z6 := D1Z2;   (* 本体の irep *)
@@ -4697,42 +7411,54 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           (* loop はブロックに何も渡さない。**引数の数だけ書く。** *)
           (* Ruby の loop { |i| } も i は nil で、ここでは未代入のまま *)
           VMCALLARGC := 0;
-        ELSIF D5Z3 = 3 THEN
-          (* h.each は鍵と値を渡す。レシーバのハッシュは R[0] に残っている *)
-          Z4 := 0 + VMREGBASE + 4000;
-          Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW0;   (* スロット番号 *)
-          Z7 := Z7 * 52 + 5816;
-          Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-          Z5 := Z5 * 4 + Z7 + 4;
-          VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
-          VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
-          Z2 := 2 * 4 + VMREGBASE + 4000;   (* R[2] に値 *)
-          Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW1;   (* スロット番号 *)
-          Z7 := Z7 * 52 + 5816;
-          Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-          Z5 := Z5 * 4 + Z7 + 4;
-          VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
-          VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
-          VMCALLARGC := 2;
-        ELSIF D5Z3 = 2 THEN
-          (* a.each はその位置の要素を渡す。レシーバの配列は R[0] に残っている *)
-          Z4 := 0 + VMREGBASE + 4000;
-          (* **スロット番号は 2 つ目のスクラッチへ。** 1 つ目には反復の添字が *)
-          (* 載っていて、これから要素の位置を出すのに使う *)
-          VMTEMP32B := D1Z4;
-          VMTEMP32BHI := D2Z4;
-          Z7 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));   (* スロット番号 *)
-          Z7 := Z7 * 52 + 5816;
-          Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-          Z5 := Z5 * 4 + Z7 + 4;
-          VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
-          VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
-          VMCALLARGC := 1;
-        ELSE
+        ELSIF D5Z3 = 1 THEN
           (* times / upto は添字を渡す *)
           VMSLOT[(Z2 - 4000) / 4].SLNUM := VMTEMP32L;
           VMSLOT[(Z2 - 4000) / 4].SLTAG := 4;
           VMCALLARGC := 1;
+        ELSIF D5Z3 = 9 THEN
+          (* **Array.new も添字です。** R[0] が配列なので、下のコレクションの *)
+          (* 枝に落ちると要素を渡してしまいます。種別で見分けます *)
+          (* **旗を立てて 1 つの枝にまとめられません。** Z6 には移り先の irep が *)
+          (* 載っていて、空いている Z が無いためです (3 行なので分けた方が安い) *)
+          VMSLOT[(Z2 - 4000) / 4].SLNUM := VMTEMP32L;
+          VMSLOT[(Z2 - 4000) / 4].SLTAG := 4;
+          VMCALLARGC := 1;
+        ELSE
+          (* **残りはコレクションの反復です** (each / any? / all? / none?)。 *)
+          (* 渡す値は種別ではなく **R[0] (レシーバ) の型タグ**で決まります。 *)
+          (* 述語は配列とハッシュで種別を分けていないためです *)
+          Z4 := 0 + VMREGBASE + 4000;   (* 窓をずらした後の R[0] がレシーバ *)
+          IF VMSLOT[(Z4 - 4000) / 4].SLTAG = 9 THEN
+            (* ハッシュは鍵と値を渡す *)
+            Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW0;   (* スロット番号 *)
+            Z7 := Z7 * 52 + 6012;
+            Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+            Z5 := Z5 * 4 + Z7 + 4;
+            VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+            VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+            Z2 := 2 * 4 + VMREGBASE + 4000;   (* R[2] に値 *)
+            Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW1;   (* スロット番号 *)
+            Z7 := Z7 * 52 + 6012;
+            Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+            Z5 := Z5 * 4 + Z7 + 4;
+            VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+            VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+            VMCALLARGC := 2;
+          ELSE
+            (* 配列はその位置の要素を渡す *)
+            (* **スロット番号は 2 つ目のスクラッチへ。** 1 つ目には反復の添字が *)
+            (* 載っていて、これから要素の位置を出すのに使う *)
+            VMTEMP32B := D1Z4;
+            VMTEMP32BHI := D2Z4;
+            Z7 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));   (* スロット番号 *)
+            Z7 := Z7 * 52 + 6012;
+            Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+            Z5 := Z5 * 4 + Z7 + 4;
+            VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+            VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+            VMCALLARGC := 1;
+          END_IF;
         END_IF;
         VMCURIREP := Z6;
         (* IREP テーブルから実行中の irep の情報を写す *)
@@ -4744,14 +7470,32 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         VMNREGS := ZR4Z1;
         (* レジスタ窓が領域からはみ出さないこと *)
         VMTEMP32 := VMREGBASE + VMNREGS * 4;
-        IF VMTEMP32 > 392 THEN
+        IF VMTEMP32 > 396 THEN
           VMSTATUS := 3;
           VMERROR := 5;
           EXIT;
         END_IF;
         VMPC := 0;
+      ELSE
+        (* 1 回も回らないとき。each / times / upto はレシーバがそのまま値になる *)
+        (* **述語だけは答えを書きます。** 空の any? は false、all? と none? は *)
+        (* true で、1 回も回らないのでフレームを積まずにここで決まります *)
+        IF Z5 = 29 THEN
+          (* any?: 空なら false *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 2;
+        END_IF;
+        IF Z5 = 30 THEN
+          (* all?: 空なら true *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
+        END_IF;
+        IF Z5 = 31 THEN
+          (* none?: 空なら true *)
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 1;
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 3;
+        END_IF;
       END_IF;
-      (* 1 回も回らないときはレシーバがそのまま呼び出しの値になる *)
 
     ELSIF VMCURRENTOPCODE = 52 THEN
       (* OP_ENTER (W): 引数の数を検査し、残りのレジスタを空にする *)
@@ -4763,6 +7507,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       Z4 := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := Z3 * 256 + Z4;   (* aspec の下位2バイト *)
+      VMEXT2 := 0;
       (* 必須引数の数 = aspec >> 18。上位バイトを 4 で割った値と同じ *)
       Z3 := VMOPERANDA / 4;
       IF VMOPERANDA <> Z3 * 4 THEN
@@ -4780,7 +7525,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* (引数を書かないブロックでも times は 1 個渡す) *)
       Z4 := 0;
       IF VMFRAMESP > 0 THEN
-        Z5 := (VMFRAMESP - 1) * 10 + 392 + Z9;
+        Z5 := (VMFRAMESP - 1) * 10 + 396 + Z9;
         IF D5Z5 >= 1 THEN
           Z4 := 1;
         END_IF;
@@ -4810,78 +7555,199 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_RETURN (B): R[b] を返して呼び出し元へ (トップレベルでは VM 停止) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMFRAMESP = 0 THEN
         (* トップレベルの return は VM 停止 *)
         VMSTATUS := 2;
         EXIT;
       ELSE
-        Z3 := (VMFRAMESP - 1) * 10 + 392 + Z9;
-        IF D5Z3 >= 1 THEN
-          VMTEMP32 := D6Z3;
-          VMTEMP32HI := D7Z3;
-          VMTEMP32L := VMTEMP32L + 1;
-          IF D5Z3 = 4 THEN
-            (* loop は上限が無い。**break でしか終わらない。** *)
-            (* 上限に合わせて必ず次の回へ入れる (添字は数えないので 0 のまま) *)
-            VMTEMP32B := D8Z3;
-            VMTEMP32BHI := D9Z3;
-            VMTEMP32L := VMTEMP32BL;
-          END_IF;
-          VMTEMP32B := D8Z3;
-          VMTEMP32BHI := D9Z3;
-          IF VMTEMP32L <= VMTEMP32BL THEN
-            (* 次の回。PC を 0 に戻し、ブロックの引数を更新するだけ *)
-            (* irep もレジスタ窓もそのまま使い回す *)
-            D6Z3 := VMTEMP32;
-            D7Z3 := VMTEMP32HI;
-            Z2 := 4 + VMREGBASE + 4000;
-            IF D5Z3 = 4 THEN
-              (* loop はブロックに何も渡さない。**引数の数だけ書く。** *)
-              (* Ruby の loop { |i| } も i は nil で、ここでは未代入のまま *)
-              VMCALLARGC := 0;
-            ELSIF D5Z3 = 3 THEN
-              (* h.each は鍵と値を渡す。レシーバのハッシュは R[0] に残っている *)
-              Z4 := 0 + VMREGBASE + 4000;
-              Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW0;   (* スロット番号 *)
-              Z7 := Z7 * 52 + 5816;
-              Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-              Z5 := Z5 * 4 + Z7 + 4;
-              VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
-              VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
-              Z2 := 2 * 4 + VMREGBASE + 4000;   (* R[2] に値 *)
-              Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW1;   (* スロット番号 *)
-              Z7 := Z7 * 52 + 5816;
-              Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-              Z5 := Z5 * 4 + Z7 + 4;
-              VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
-              VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
-              VMCALLARGC := 2;
-            ELSIF D5Z3 = 2 THEN
-              (* a.each はその位置の要素を渡す。レシーバの配列は R[0] に残っている *)
-              Z4 := 0 + VMREGBASE + 4000;
-              (* **スロット番号は 2 つ目のスクラッチへ。** 1 つ目には反復の添字が *)
-              (* 載っていて、これから要素の位置を出すのに使う *)
+        Z3 := (VMFRAMESP - 1) * 10 + 396 + Z9;
+        (* **new は戻り値を写さない。** R[0] に残っているのは確保した *)
+        (* オブジェクトで、それがそのまま Counter.new の値になる *)
+        IF D5Z3 = 5 THEN
+          VMFRAMESP := VMFRAMESP - 1;
+          (* 外した段がそのまま戻り先。減らした後なので top_frame_expr ではない *)
+          Z3 := VMFRAMESP * 10 + 396 + Z9;
+          VMPC := D0Z3;
+          Z5 := D1Z3;
+          VMREGBASE := D2Z3;
+          VMCURIREP := Z5;
+          (* IREP テーブルから実行中の irep の情報を写す *)
+          Z1 := Z5 * 8 + VMIREPTABLE;
+          VMCURBYTECODE := ZR0Z1;
+          VMBYTECODELEN := ZR1Z1;
+          VMCURPOOL := ZR2Z1;
+          VMCURSYMBOLS := ZR3Z1;
+          VMNREGS := ZR4Z1;
+        ELSE
+          IF D5Z3 >= 1 THEN
+            IF D5Z3 = 9 THEN
+              Z4 := 0 + VMREGBASE + 4000;   (* 窓をずらした後の R[0] が配列 *)
               VMTEMP32B := D1Z4;
               VMTEMP32BHI := D2Z4;
-              Z7 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));   (* スロット番号 *)
-              Z7 := Z7 * 52 + 5816;
-              Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-              Z5 := Z5 * 4 + Z7 + 4;
-              VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
-              VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
-              VMCALLARGC := 1;
-            ELSE
-              (* times / upto は添字を渡す *)
-              VMSLOT[(Z2 - 4000) / 4].SLNUM := VMTEMP32L;
-              VMSLOT[(Z2 - 4000) / 4].SLTAG := 4;
-              VMCALLARGC := 1;
+              Z2 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL)) * 52 + 6012;
+              VMTEMP32 := D6Z3;
+              VMTEMP32HI := D7Z3;
+              Z2 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L)) * 4 + Z2 + 4;
+              VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
+              VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
             END_IF;
-            VMPC := 0;
+            VMPREDSTOP := 0;
+            IF D5Z3 >= 6 THEN
+              (* **鍵と Z の両方を分けます。** 鍵が同じだと「別の枝でアドレスを *)
+              (* 載せた」で生成器が止まり (ふつうの return も同じ場所を使う)、 *)
+              (* **Z が同じだと黙って後の方だけが残ります。** 既定は [:reg, :a] *)
+              (* 以外すべて Z2 なので、ここは Z1 を名指しします。Z1 はこの時点で *)
+              (* 命令の取り出しを終えていて空いています (Z3 はフレーム) *)
+              IF D5Z3 = 6 THEN
+                (* any?: ブロックの値が真なら打ち切って true を返す *)
+                IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 2 THEN
+                  VMSLOT[VMREGSLOT + 0].SLNUM := 1;
+                  VMSLOT[VMREGSLOT + 0].SLTAG := 3;
+                  VMPREDSTOP := 1;
+                END_IF;
+              END_IF;
+              IF D5Z3 = 7 THEN
+                (* all?: ブロックの値が偽なら打ち切って false を返す *)
+                IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 2 THEN
+                  VMSLOT[VMREGSLOT + 0].SLNUM := 0;
+                  VMSLOT[VMREGSLOT + 0].SLTAG := 2;
+                  VMPREDSTOP := 1;
+                END_IF;
+              END_IF;
+              IF D5Z3 = 8 THEN
+                (* none?: ブロックの値が真なら打ち切って false を返す *)
+                IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 2 THEN
+                  VMSLOT[VMREGSLOT + 0].SLNUM := 0;
+                  VMSLOT[VMREGSLOT + 0].SLTAG := 2;
+                  VMPREDSTOP := 1;
+                END_IF;
+              END_IF;
+            END_IF;
+            VMTEMP32 := D6Z3;
+            VMTEMP32HI := D7Z3;
+            VMTEMP32L := VMTEMP32L + 1;
+            IF D5Z3 = 4 THEN
+              (* loop は上限が無い。**break でしか終わらない。** *)
+              (* 上限に合わせて必ず次の回へ入れる (添字は数えないので 0 のまま) *)
+              VMTEMP32B := D8Z3;
+              VMTEMP32BHI := D9Z3;
+              VMTEMP32L := VMTEMP32BL;
+            END_IF;
+            IF VMPREDSTOP <> 0 THEN
+              (* 述語が答えを出した。残りは見ずに終わらせる *)
+              VMTEMP32B := D8Z3;
+              VMTEMP32BHI := D9Z3;
+              VMTEMP32L := VMTEMP32BL + 1;
+            END_IF;
+            VMTEMP32B := D8Z3;
+            VMTEMP32BHI := D9Z3;
+            IF VMTEMP32L <= VMTEMP32BL THEN
+              (* 次の回。PC を 0 に戻し、ブロックの引数を更新するだけ *)
+              (* irep もレジスタ窓もそのまま使い回す *)
+              D6Z3 := VMTEMP32;
+              D7Z3 := VMTEMP32HI;
+              Z2 := 4 + VMREGBASE + 4000;
+              IF D5Z3 = 4 THEN
+                (* loop はブロックに何も渡さない。**引数の数だけ書く。** *)
+                (* Ruby の loop { |i| } も i は nil で、ここでは未代入のまま *)
+                VMCALLARGC := 0;
+              ELSIF D5Z3 = 1 THEN
+                (* times / upto は添字を渡す *)
+                VMSLOT[(Z2 - 4000) / 4].SLNUM := VMTEMP32L;
+                VMSLOT[(Z2 - 4000) / 4].SLTAG := 4;
+                VMCALLARGC := 1;
+              ELSIF D5Z3 = 9 THEN
+                (* **Array.new も添字です。** R[0] が配列なので、下のコレクションの *)
+                (* 枝に落ちると要素を渡してしまいます。種別で見分けます *)
+                (* **旗を立てて 1 つの枝にまとめられません。** Z6 には移り先の irep が *)
+                (* 載っていて、空いている Z が無いためです (3 行なので分けた方が安い) *)
+                VMSLOT[(Z2 - 4000) / 4].SLNUM := VMTEMP32L;
+                VMSLOT[(Z2 - 4000) / 4].SLTAG := 4;
+                VMCALLARGC := 1;
+              ELSE
+                (* **残りはコレクションの反復です** (each / any? / all? / none?)。 *)
+                (* 渡す値は種別ではなく **R[0] (レシーバ) の型タグ**で決まります。 *)
+                (* 述語は配列とハッシュで種別を分けていないためです *)
+                Z4 := 0 + VMREGBASE + 4000;   (* 窓をずらした後の R[0] がレシーバ *)
+                IF VMSLOT[(Z4 - 4000) / 4].SLTAG = 9 THEN
+                  (* ハッシュは鍵と値を渡す *)
+                  Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW0;   (* スロット番号 *)
+                  Z7 := Z7 * 52 + 6012;
+                  Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+                  Z5 := Z5 * 4 + Z7 + 4;
+                  VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+                  VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+                  Z2 := 2 * 4 + VMREGBASE + 4000;   (* R[2] に値 *)
+                  Z7 := VMSLOTW[(Z4 - 4000) / 4].SLW1;   (* スロット番号 *)
+                  Z7 := Z7 * 52 + 6012;
+                  Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+                  Z5 := Z5 * 4 + Z7 + 4;
+                  VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+                  VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+                  VMCALLARGC := 2;
+                ELSE
+                  (* 配列はその位置の要素を渡す *)
+                  (* **スロット番号は 2 つ目のスクラッチへ。** 1 つ目には反復の添字が *)
+                  (* 載っていて、これから要素の位置を出すのに使う *)
+                  VMTEMP32B := D1Z4;
+                  VMTEMP32BHI := D2Z4;
+                  Z7 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));   (* スロット番号 *)
+                  Z7 := Z7 * 52 + 6012;
+                  Z5 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
+                  Z5 := Z5 * 4 + Z7 + 4;
+                  VMSLOT[(Z2 - 4000) / 4].SLNUM := VMSLOT[(Z5 - 4000) / 4].SLNUM;
+                  VMSLOT[(Z2 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
+                  VMCALLARGC := 1;
+                END_IF;
+              END_IF;
+              VMPC := 0;
+            ELSE
+              (* 反復の終わり。R[0] にはレシーバが残っており、それが呼び出しの値になる *)
+              (* **述語だけは R[0] を答えに書き換えます。** 打ち切ったときは *)
+              (* predicate_decision が書いてあるので、尽きたときだけここで書く *)
+              IF VMPREDSTOP = 0 THEN
+                IF D5Z3 >= 6 THEN
+                  IF D5Z3 = 6 THEN
+                    (* any?: 尽きたら false *)
+                    VMSLOT[VMREGSLOT + 0].SLNUM := 0;
+                    VMSLOT[VMREGSLOT + 0].SLTAG := 2;
+                  END_IF;
+                  IF D5Z3 = 7 THEN
+                    (* all?: 尽きたら true *)
+                    VMSLOT[VMREGSLOT + 0].SLNUM := 1;
+                    VMSLOT[VMREGSLOT + 0].SLTAG := 3;
+                  END_IF;
+                  IF D5Z3 = 8 THEN
+                    (* none?: 尽きたら true *)
+                    VMSLOT[VMREGSLOT + 0].SLNUM := 1;
+                    VMSLOT[VMREGSLOT + 0].SLTAG := 3;
+                  END_IF;
+                END_IF;
+              END_IF;
+              VMFRAMESP := VMFRAMESP - 1;
+              (* 外した段がそのまま戻り先。減らした後なので top_frame_expr ではない *)
+              Z3 := VMFRAMESP * 10 + 396 + Z9;
+              VMPC := D0Z3;
+              Z5 := D1Z3;
+              VMREGBASE := D2Z3;
+              VMCURIREP := Z5;
+              (* IREP テーブルから実行中の irep の情報を写す *)
+              Z1 := Z5 * 8 + VMIREPTABLE;
+              VMCURBYTECODE := ZR0Z1;
+              VMBYTECODELEN := ZR1Z1;
+              VMCURPOOL := ZR2Z1;
+              VMCURSYMBOLS := ZR3Z1;
+              VMNREGS := ZR4Z1;
+            END_IF;
           ELSE
-            (* 反復の終わり。R[0] にはレシーバが残っており、それが呼び出しの値になる *)
+            (* R[a] を R[0] へ写す。R[0] は呼んだ側の R[a] と同じ場所なので *)
+            (* これで戻り値が呼び出し元から見える位置に入る *)
+            VMSLOT[VMREGSLOT + 0].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
+            VMSLOT[VMREGSLOT + 0].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
             VMFRAMESP := VMFRAMESP - 1;
             (* 外した段がそのまま戻り先。減らした後なので top_frame_expr ではない *)
-            Z3 := VMFRAMESP * 10 + 392 + Z9;
+            Z3 := VMFRAMESP * 10 + 396 + Z9;
             VMPC := D0Z3;
             Z5 := D1Z3;
             VMREGBASE := D2Z3;
@@ -4894,48 +7760,21 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             VMCURSYMBOLS := ZR3Z1;
             VMNREGS := ZR4Z1;
           END_IF;
-        ELSE
-          (* R[a] を R[0] へ写す。R[0] は呼んだ側の R[a] と同じ場所なので *)
-          (* これで戻り値が呼び出し元から見える位置に入る *)
-          VMSLOT[VMREGSLOT + 0].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM;
-          VMSLOT[VMREGSLOT + 0].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
-          VMFRAMESP := VMFRAMESP - 1;
-          (* 外した段がそのまま戻り先。減らした後なので top_frame_expr ではない *)
-          Z3 := VMFRAMESP * 10 + 392 + Z9;
-          VMPC := D0Z3;
-          Z5 := D1Z3;
-          VMREGBASE := D2Z3;
-          VMCURIREP := Z5;
-          (* IREP テーブルから実行中の irep の情報を写す *)
-          Z1 := Z5 * 8 + VMIREPTABLE;
-          VMCURBYTECODE := ZR0Z1;
-          VMBYTECODELEN := ZR1Z1;
-          VMCURPOOL := ZR2Z1;
-          VMCURSYMBOLS := ZR3Z1;
-          VMNREGS := ZR4Z1;
         END_IF;
       END_IF;
 
-    ELSE
-      (* 未知のオペコード: エラー *)
-      VMSTATUS := 3;
-      VMERROR := VMCURRENTOPCODE;
-      EXIT;
-
-    END_IF;
-  ELSIF VMCURRENTOPCODE <= 66 THEN
-    (* オペコード 0x39 - 0x42 *)
-    IF VMCURRENTOPCODE = 58 THEN
+    ELSIF VMCURRENTOPCODE = 58 THEN
       (* OP_BREAK (B): 反復を打ち切って R[a] を返す *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMFRAMESP = 0 THEN
         (* 反復の外での break *)
         VMSTATUS := 3;
         VMERROR := 9;
         EXIT;
       END_IF;
-      Z3 := (VMFRAMESP - 1) * 10 + 392 + Z9;
+      Z3 := (VMFRAMESP - 1) * 10 + 396 + Z9;
       IF D5Z3 < 1 THEN
         VMSTATUS := 3;
         VMERROR := 9;
@@ -4946,7 +7785,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMSLOT[VMREGSLOT + 0].SLTAG := VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG;
       VMFRAMESP := VMFRAMESP - 1;
       (* 外した段がそのまま戻り先。減らした後なので top_frame_expr ではない *)
-      Z3 := VMFRAMESP * 10 + 392 + Z9;
+      Z3 := VMFRAMESP * 10 + 396 + Z9;
       VMPC := D0Z3;
       Z5 := D1Z3;
       VMREGBASE := D2Z3;
@@ -4963,6 +7802,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_ADD (B): R[a] = R[a] + R[a+1] *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM + VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM;
@@ -4977,17 +7817,207 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 5;
         ELSE
           IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 7 THEN
-            (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+            (* プールの空きスロットを決める *)
             IF VMARRAYSP >= 32 THEN
-              VMSTATUS := 3;
-              VMERROR := 10;
-              EXIT;
+              (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+              (* 空き表から配る。32 なら尽きた印 *)
+              VMW3677 := 32;
+              (* アドレスを載せる Z を 1 本借りる *)
+              VMW3681 := Z6;
+              (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+              IF VMW3687 < 32 THEN
+                FOR VMW3676 := VMW3687 TO 31 DO
+                  (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                  Z6 := VMW3676 * 52 + 6012;
+                  (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                  IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                    VMW3677 := VMW3676;
+                  END_IF;
+                END_FOR;
+              END_IF;
+              (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+              VMW3687 := VMW3677 + 1;
+              (* 借りた Z を返す *)
+              Z6 := VMW3681;
+              IF VMW3677 >= 32 THEN
+                (* 空き表も尽きた。**ここで初めて走査する** *)
+                (* --- 回収 (使い切ったときだけ走る) --- *)
+                (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+                VMW3681 := Z6;
+                VMW3682 := Z7;
+                (* 印と走査済みを消す *)
+                FOR VMW3676 := 0 TO 31 DO
+                  Z6 := VMW3676 * 52 + 6012;
+                  D1Z6 := 0;
+                  D2Z6 := 0;
+                END_FOR;
+                (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+                (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+                FOR VMW3676 := 0 TO 379 DO
+                  IF VMW3676 < 80 THEN
+                    Z7 := VMW3676 * 4 + 4076;
+                  ELSE
+                    Z7 := (VMW3676 - 80) * 4 + 4812;
+                  END_IF;
+                  VMW3678 := D0Z7;
+                  IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                    IF VMW3678 = 9 THEN
+                      (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                      (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                      Z6 := (D2Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := 8;
+                        VMW3680 := 1;
+                      END_IF;
+                    ELSIF VMW3678 = 10 THEN
+                      (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                      IF D1Z7 > 0 THEN
+                        Z6 := (D1Z7 - 1) * 52 + 6012;
+                        IF D1Z6 = 0 THEN
+                          D1Z6 := 10;
+                          VMW3680 := 1;
+                        END_IF;
+                      END_IF;
+                    ELSE
+                      (* 文字列と配列。値がそのままスロット番号 *)
+                      Z6 := (D1Z7) * 52 + 6012;
+                      IF D1Z6 = 0 THEN
+                        D1Z6 := VMW3678;
+                        VMW3680 := 1;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_FOR;
+                (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+                (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+                IF VMW3679 > 0 THEN
+                  Z6 := (VMW3679 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 8;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+                (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+                (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+                (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+                (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+                (* ルート走査で印が付いているので 1 周は回す *)
+                VMW3680 := 1;
+                FOR VMW3683 := 0 TO 31 DO
+                  IF VMW3680 <> 0 THEN
+                    VMW3680 := 0;
+                    FOR VMW3676 := 0 TO 31 DO
+                      Z6 := VMW3676 * 52 + 6012;
+                      (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                      VMW3684 := Z6;
+                      VMW3678 := D1Z6;
+                      IF VMW3678 <> 0 THEN
+                        IF D2Z6 = 0 THEN
+                          D2Z6 := 1;
+                          (* 文字列の中身はバイト列。辿らない *)
+                          IF VMW3678 <> 7 THEN
+                            IF VMW3678 = 10 THEN
+                              (* インスタンス変数は容量いっぱい使う *)
+                              VMW3686 := 12;
+                            ELSE
+                              (* 配列は要素数まで *)
+                              VMW3686 := D0Z6;
+                            END_IF;
+                            (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                            (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                            (* プールの外へ印を書きに行くことがある *)
+                            (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                            IF VMW3686 > 0 THEN
+                              VMW3686 := VMW3686 - 1;
+                              (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                              FOR VMW3685 := 0 TO VMW3686 DO
+                                Z7 := VMW3684 + 4 + VMW3685 * 4;
+                                VMW3678 := D0Z7;
+                                IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                                  IF VMW3678 = 9 THEN
+                                    (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                                    (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                    Z6 := (D2Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := 8;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  ELSIF VMW3678 = 10 THEN
+                                    (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                                    IF D1Z7 > 0 THEN
+                                      Z6 := (D1Z7 - 1) * 52 + 6012;
+                                      IF D1Z6 = 0 THEN
+                                        D1Z6 := 10;
+                                        VMW3680 := 1;
+                                      END_IF;
+                                    END_IF;
+                                  ELSE
+                                    (* 文字列と配列。値がそのままスロット番号 *)
+                                    Z6 := (D1Z7) * 52 + 6012;
+                                    IF D1Z6 = 0 THEN
+                                      D1Z6 := VMW3678;
+                                      VMW3680 := 1;
+                                    END_IF;
+                                  END_IF;
+                                END_IF;
+                              END_FOR;
+                            END_IF;
+                          END_IF;
+                        END_IF;
+                      END_IF;
+                    END_FOR;
+                  END_IF;
+                END_FOR;
+                (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+                VMW3687 := 0;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                Z7 := VMW3682;
+                (* 空き表から配る。32 なら尽きた印 *)
+                VMW3677 := 32;
+                (* アドレスを載せる Z を 1 本借りる *)
+                VMW3681 := Z6;
+                (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+                IF VMW3687 < 32 THEN
+                  FOR VMW3676 := VMW3687 TO 31 DO
+                    (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+                    Z6 := VMW3676 * 52 + 6012;
+                    (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+                    IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                      VMW3677 := VMW3676;
+                    END_IF;
+                  END_FOR;
+                END_IF;
+                (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+                VMW3687 := VMW3677 + 1;
+                (* 借りた Z を返す *)
+                Z6 := VMW3681;
+                IF VMW3677 >= 32 THEN
+                  (* 全スロットが生きている。回収しても足りない *)
+                  VMSTATUS := 3;
+                  VMERROR := 10;
+                  EXIT;
+                END_IF;
+              END_IF;
+            ELSE
+              (* まだ順に渡せる *)
+              VMW3677 := VMARRAYSP;
             END_IF;
             Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-            Z4 := Z4 * 52 + 5816;
+            Z4 := Z4 * 52 + 6012;
             VMTEMP32L := INT_TO_DINT(D0Z4);
             Z5 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-            Z5 := Z5 * 52 + 5816;
+            Z5 := Z5 * 52 + 6012;
             VMTEMP32BL := INT_TO_DINT(D0Z5);
             (* 1 スロットに収まること *)
             Z6 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L)) + WORD_TO_INT(DINT_TO_WORD(VMTEMP32BL));
@@ -4997,7 +8027,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               EXIT;
             END_IF;
             (* 新しいスロットへ左側をワード単位で写す。並びが同じなのでそのまま *)
-            Z3 := VMARRAYSP * 52 + 5816;
+            Z3 := VMW3677 * 52 + 6012;
             D0Z3 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
             VMSTRLIMIT := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L)) + 1;
             VMSTRLIMIT := VMSTRLIMIT / 2;
@@ -5068,9 +8098,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             (* 長さを更新する *)
             VMTEMP32L := VMTEMP32L + VMTEMP32BL;
             D0Z3 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
-            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+            VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
             VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 7;
-            VMARRAYSP := VMARRAYSP + 1;
+            (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+            IF VMW3677 = VMARRAYSP THEN
+              VMARRAYSP := VMARRAYSP + 1;
+            END_IF;
           ELSE
             VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM + VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM;
             VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 4;
@@ -5078,12 +8111,29 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         END_IF;
       END_IF;
 
-    ELSIF VMCURRENTOPCODE = 61 THEN
+    ELSE
+      (* 未知のオペコード: エラー *)
+      VMSTATUS := 3;
+      VMERROR := VMCURRENTOPCODE;
+      EXIT;
+
+    END_IF;
+  ELSIF VMCURRENTOPCODE <= 69 THEN
+    (* オペコード 0x3D - 0x45 *)
+    IF VMCURRENTOPCODE = 61 THEN
       (* OP_ADDI (BB): R[a] = R[a] + b *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM + INT_TO_REAL(VMOPERANDB);
         VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 5;
@@ -5096,6 +8146,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_SUB (B): R[a] = R[a] - R[a+1] *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM - VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM;
@@ -5120,6 +8171,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM - INT_TO_REAL(VMOPERANDB);
         VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 5;
@@ -5132,6 +8191,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_MUL (B): R[a] = R[a] * R[a+1] *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM * VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM;
@@ -5154,6 +8214,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_DIV (B): R[a] = R[a] / R[a+1] *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           IF VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM <> 0.0 THEN
@@ -5248,6 +8309,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_EQ (B): R[a] = (R[a] == R[a+1]) ? true : false *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       (* 数値は型が違っても値で比べる (Ruby では 1 == 1.0 は真) *)
       (* 数値以外は型と値の両方が一致したときだけ真 (nil == false は偽) *)
       (* 結果を R[a] に書くと比較元が壊れるため、先に判定してから代入する *)
@@ -5255,16 +8317,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* シンボルや配列のタグは 4 より大きいので、上限も見ないと *)
       (* 番号やスロット番号が数値として比べられてしまう *)
       Z3 := 0;
-      IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG >= 4 THEN
-        IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 5 THEN
-          Z3 := 1;
-        END_IF;
+      IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG >= 4) AND (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <= 5) THEN
+        Z3 := 1;
       END_IF;
       Z4 := 0;
-      IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG >= 4 THEN
-        IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG <= 5 THEN
-          Z4 := 1;
-        END_IF;
+      IF (VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG >= 4) AND (VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG <= 5) THEN
+        Z4 := 1;
       END_IF;
       IF Z3 = 1 THEN
         IF Z4 = 1 THEN
@@ -5301,10 +8359,10 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             VMSTRSAVEDZ := Z3;
             VMSTRFLAG := 0;
             Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-            Z3 := Z3 * 52 + 5816;
+            Z3 := Z3 * 52 + 6012;
             VMSTRTEMP := D0Z3;   (* バイト数 *)
             Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-            Z3 := Z3 * 52 + 5816;
+            Z3 := Z3 * 52 + 6012;
             IF VMSTRTEMP = D0Z3 THEN
               (* バイト数が同じ。ここから中身を見る *)
               VMSTRFLAG := 1;
@@ -5314,11 +8372,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
                 VMSTRLIMIT := VMSTRLIMIT - 1;
                 FOR VMSTRINDEX := 0 TO VMSTRLIMIT DO
                   Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-                  Z3 := Z3 * 52 + 5816;
+                  Z3 := Z3 * 52 + 6012;
                   Z3 := VMSTRINDEX + Z3 + 4;
                   VMSTRTEMP := D0Z3;
                   Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-                  Z3 := Z3 * 52 + 5816;
+                  Z3 := Z3 * 52 + 6012;
                   Z3 := VMSTRINDEX + Z3 + 4;
                   IF VMSTRTEMP <> D0Z3 THEN
                     VMSTRFLAG := 0;
@@ -5346,19 +8404,11 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 2;
       END_IF;
 
-    ELSE
-      (* 未知のオペコード: エラー *)
-      VMSTATUS := 3;
-      VMERROR := VMCURRENTOPCODE;
-      EXIT;
-
-    END_IF;
-  ELSIF VMCURRENTOPCODE <= 82 THEN
-    (* オペコード 0x43 - 0x52 *)
-    IF VMCURRENTOPCODE = 67 THEN
+    ELSIF VMCURRENTOPCODE = 67 THEN
       (* OP_LT (B): R[a] = (R[a] < R[a+1]) ? true : false *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           IF VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM < VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM THEN
@@ -5401,6 +8451,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_LE (B): R[a] = (R[a] <= R[a+1]) ? true : false *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           IF VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM <= VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM THEN
@@ -5443,6 +8494,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_GT (B): R[a] = (R[a] > R[a+1]) ? true : false *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           IF VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM > VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM THEN
@@ -5481,10 +8533,20 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         END_IF;
       END_IF;
 
-    ELSIF VMCURRENTOPCODE = 70 THEN
+    ELSE
+      (* 未知のオペコード: エラー *)
+      VMSTATUS := 3;
+      VMERROR := VMCURRENTOPCODE;
+      EXIT;
+
+    END_IF;
+  ELSIF VMCURRENTOPCODE <= 92 THEN
+    (* オペコード 0x46 - 0x5C *)
+    IF VMCURRENTOPCODE = 70 THEN
       (* OP_GE (B): R[a] = (R[a] >= R[a+1]) ? true : false *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 5 THEN
         IF VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLTAG = 5 THEN
           IF VMSLOTF[VMREGSLOT + VMOPERANDA].SLNUM >= VMSLOTF[VMREGSLOT + VMOPERANDA + 1].SLNUM THEN
@@ -5529,11 +8591,209 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
-      (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
+      (* プールの空きスロットを決める *)
       IF VMARRAYSP >= 32 THEN
-        VMSTATUS := 3;
-        VMERROR := 10;
-        EXIT;
+        (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+        (* 空き表から配る。32 なら尽きた印 *)
+        VMW3677 := 32;
+        (* アドレスを載せる Z を 1 本借りる *)
+        VMW3681 := Z6;
+        (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+        IF VMW3687 < 32 THEN
+          FOR VMW3676 := VMW3687 TO 31 DO
+            (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+            Z6 := VMW3676 * 52 + 6012;
+            (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+            IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+              VMW3677 := VMW3676;
+            END_IF;
+          END_FOR;
+        END_IF;
+        (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+        VMW3687 := VMW3677 + 1;
+        (* 借りた Z を返す *)
+        Z6 := VMW3681;
+        IF VMW3677 >= 32 THEN
+          (* 空き表も尽きた。**ここで初めて走査する** *)
+          (* --- 回収 (使い切ったときだけ走る) --- *)
+          (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+          VMW3681 := Z6;
+          VMW3682 := Z7;
+          (* 印と走査済みを消す *)
+          FOR VMW3676 := 0 TO 31 DO
+            Z6 := VMW3676 * 52 + 6012;
+            D1Z6 := 0;
+            D2Z6 := 0;
+          END_FOR;
+          (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+          (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+          FOR VMW3676 := 0 TO 379 DO
+            IF VMW3676 < 80 THEN
+              Z7 := VMW3676 * 4 + 4076;
+            ELSE
+              Z7 := (VMW3676 - 80) * 4 + 4812;
+            END_IF;
+            VMW3678 := D0Z7;
+            IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+              IF VMW3678 = 9 THEN
+                (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+                Z6 := (D2Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              ELSIF VMW3678 = 10 THEN
+                (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                IF D1Z7 > 0 THEN
+                  Z6 := (D1Z7 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 10;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* 文字列と配列。値がそのままスロット番号 *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := VMW3678;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+            END_IF;
+          END_FOR;
+          (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+          (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+          IF VMW3679 > 0 THEN
+            Z6 := (VMW3679 - 1) * 52 + 6012;
+            IF D1Z6 = 0 THEN
+              D1Z6 := 8;
+              VMW3680 := 1;
+            END_IF;
+          END_IF;
+          (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+          (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+          (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+          (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+          (* ルート走査で印が付いているので 1 周は回す *)
+          VMW3680 := 1;
+          FOR VMW3683 := 0 TO 31 DO
+            IF VMW3680 <> 0 THEN
+              VMW3680 := 0;
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                VMW3684 := Z6;
+                VMW3678 := D1Z6;
+                IF VMW3678 <> 0 THEN
+                  IF D2Z6 = 0 THEN
+                    D2Z6 := 1;
+                    (* 文字列の中身はバイト列。辿らない *)
+                    IF VMW3678 <> 7 THEN
+                      IF VMW3678 = 10 THEN
+                        (* インスタンス変数は容量いっぱい使う *)
+                        VMW3686 := 12;
+                      ELSE
+                        (* 配列は要素数まで *)
+                        VMW3686 := D0Z6;
+                      END_IF;
+                      (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                      (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                      (* プールの外へ印を書きに行くことがある *)
+                      (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                      IF VMW3686 > 0 THEN
+                        VMW3686 := VMW3686 - 1;
+                        (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                        FOR VMW3685 := 0 TO VMW3686 DO
+                          Z7 := VMW3684 + 4 + VMW3685 * 4;
+                          VMW3678 := D0Z7;
+                          IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                            IF VMW3678 = 9 THEN
+                              (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                              (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                              Z6 := (D2Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                            ELSIF VMW3678 = 10 THEN
+                              (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                              IF D1Z7 > 0 THEN
+                                Z6 := (D1Z7 - 1) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 10;
+                                  VMW3680 := 1;
+                                END_IF;
+                              END_IF;
+                            ELSE
+                              (* 文字列と配列。値がそのままスロット番号 *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := VMW3678;
+                                VMW3680 := 1;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_FOR;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+            END_IF;
+          END_FOR;
+          (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+          VMW3687 := 0;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          Z7 := VMW3682;
+          (* 空き表から配る。32 なら尽きた印 *)
+          VMW3677 := 32;
+          (* アドレスを載せる Z を 1 本借りる *)
+          VMW3681 := Z6;
+          (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+          IF VMW3687 < 32 THEN
+            FOR VMW3676 := VMW3687 TO 31 DO
+              (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+              Z6 := VMW3676 * 52 + 6012;
+              (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+              IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                VMW3677 := VMW3676;
+              END_IF;
+            END_FOR;
+          END_IF;
+          (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+          VMW3687 := VMW3677 + 1;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          IF VMW3677 >= 32 THEN
+            (* 全スロットが生きている。回収しても足りない *)
+            VMSTATUS := 3;
+            VMERROR := 10;
+            EXIT;
+          END_IF;
+        END_IF;
+      ELSE
+        (* まだ順に渡せる *)
+        VMW3677 := VMARRAYSP;
       END_IF;
       IF VMOPERANDB > 12 THEN
         (* 1 スロットの容量を超える要素数 *)
@@ -5542,7 +8802,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       (* スロットの見出し *)
-      Z2 := VMARRAYSP * 52 + 5816;
+      Z2 := VMW3677 * 52 + 6012;
       D0Z2 := VMOPERANDB;
       (* 要素を写す。要素数 0 (空配列) では引き算もしない *)
       (* EM は16ビット符号なしのため、0 - 1 は 65535 になり得る *)
@@ -5555,9 +8815,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           VMSLOT[(Z6 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
         END_FOR;
       END_IF;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 8;
-      VMARRAYSP := VMARRAYSP + 1;
+      (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+      IF VMW3677 = VMARRAYSP THEN
+        VMARRAYSP := VMARRAYSP + 1;
+      END_IF;
 
     ELSIF VMCURRENTOPCODE = 72 THEN
       (* OP_ARRAY2 (BBB): R[a] = [R[b] .. R[b+c-1]] *)
@@ -5565,13 +8828,211 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
       VMOPERANDC := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
-      (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+      VMEXT2 := 0;
+      (* プールの空きスロットを決める *)
       IF VMARRAYSP >= 32 THEN
-        VMSTATUS := 3;
-        VMERROR := 10;
-        EXIT;
+        (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+        (* 空き表から配る。32 なら尽きた印 *)
+        VMW3677 := 32;
+        (* アドレスを載せる Z を 1 本借りる *)
+        VMW3681 := Z6;
+        (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+        IF VMW3687 < 32 THEN
+          FOR VMW3676 := VMW3687 TO 31 DO
+            (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+            Z6 := VMW3676 * 52 + 6012;
+            (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+            IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+              VMW3677 := VMW3676;
+            END_IF;
+          END_FOR;
+        END_IF;
+        (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+        VMW3687 := VMW3677 + 1;
+        (* 借りた Z を返す *)
+        Z6 := VMW3681;
+        IF VMW3677 >= 32 THEN
+          (* 空き表も尽きた。**ここで初めて走査する** *)
+          (* --- 回収 (使い切ったときだけ走る) --- *)
+          (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+          VMW3681 := Z6;
+          VMW3682 := Z7;
+          (* 印と走査済みを消す *)
+          FOR VMW3676 := 0 TO 31 DO
+            Z6 := VMW3676 * 52 + 6012;
+            D1Z6 := 0;
+            D2Z6 := 0;
+          END_FOR;
+          (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+          (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+          FOR VMW3676 := 0 TO 379 DO
+            IF VMW3676 < 80 THEN
+              Z7 := VMW3676 * 4 + 4076;
+            ELSE
+              Z7 := (VMW3676 - 80) * 4 + 4812;
+            END_IF;
+            VMW3678 := D0Z7;
+            IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+              IF VMW3678 = 9 THEN
+                (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+                Z6 := (D2Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              ELSIF VMW3678 = 10 THEN
+                (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                IF D1Z7 > 0 THEN
+                  Z6 := (D1Z7 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 10;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* 文字列と配列。値がそのままスロット番号 *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := VMW3678;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+            END_IF;
+          END_FOR;
+          (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+          (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+          IF VMW3679 > 0 THEN
+            Z6 := (VMW3679 - 1) * 52 + 6012;
+            IF D1Z6 = 0 THEN
+              D1Z6 := 8;
+              VMW3680 := 1;
+            END_IF;
+          END_IF;
+          (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+          (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+          (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+          (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+          (* ルート走査で印が付いているので 1 周は回す *)
+          VMW3680 := 1;
+          FOR VMW3683 := 0 TO 31 DO
+            IF VMW3680 <> 0 THEN
+              VMW3680 := 0;
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                VMW3684 := Z6;
+                VMW3678 := D1Z6;
+                IF VMW3678 <> 0 THEN
+                  IF D2Z6 = 0 THEN
+                    D2Z6 := 1;
+                    (* 文字列の中身はバイト列。辿らない *)
+                    IF VMW3678 <> 7 THEN
+                      IF VMW3678 = 10 THEN
+                        (* インスタンス変数は容量いっぱい使う *)
+                        VMW3686 := 12;
+                      ELSE
+                        (* 配列は要素数まで *)
+                        VMW3686 := D0Z6;
+                      END_IF;
+                      (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                      (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                      (* プールの外へ印を書きに行くことがある *)
+                      (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                      IF VMW3686 > 0 THEN
+                        VMW3686 := VMW3686 - 1;
+                        (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                        FOR VMW3685 := 0 TO VMW3686 DO
+                          Z7 := VMW3684 + 4 + VMW3685 * 4;
+                          VMW3678 := D0Z7;
+                          IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                            IF VMW3678 = 9 THEN
+                              (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                              (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                              Z6 := (D2Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                            ELSIF VMW3678 = 10 THEN
+                              (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                              IF D1Z7 > 0 THEN
+                                Z6 := (D1Z7 - 1) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 10;
+                                  VMW3680 := 1;
+                                END_IF;
+                              END_IF;
+                            ELSE
+                              (* 文字列と配列。値がそのままスロット番号 *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := VMW3678;
+                                VMW3680 := 1;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_FOR;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+            END_IF;
+          END_FOR;
+          (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+          VMW3687 := 0;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          Z7 := VMW3682;
+          (* 空き表から配る。32 なら尽きた印 *)
+          VMW3677 := 32;
+          (* アドレスを載せる Z を 1 本借りる *)
+          VMW3681 := Z6;
+          (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+          IF VMW3687 < 32 THEN
+            FOR VMW3676 := VMW3687 TO 31 DO
+              (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+              Z6 := VMW3676 * 52 + 6012;
+              (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+              IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                VMW3677 := VMW3676;
+              END_IF;
+            END_FOR;
+          END_IF;
+          (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+          VMW3687 := VMW3677 + 1;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          IF VMW3677 >= 32 THEN
+            (* 全スロットが生きている。回収しても足りない *)
+            VMSTATUS := 3;
+            VMERROR := 10;
+            EXIT;
+          END_IF;
+        END_IF;
+      ELSE
+        (* まだ順に渡せる *)
+        VMW3677 := VMARRAYSP;
       END_IF;
       IF VMOPERANDC > 12 THEN
         (* 1 スロットの容量を超える要素数 *)
@@ -5580,7 +9041,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       (* スロットの見出し *)
-      Z2 := VMARRAYSP * 52 + 5816;
+      Z2 := VMW3677 * 52 + 6012;
       D0Z2 := VMOPERANDC;
       (* 要素を写す。要素数 0 (空配列) では引き算もしない *)
       (* EM は16ビット符号なしのため、0 - 1 は 65535 になり得る *)
@@ -5593,9 +9054,12 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           VMSLOT[(Z6 - 4000) / 4].SLTAG := VMSLOT[(Z5 - 4000) / 4].SLTAG;
         END_FOR;
       END_IF;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 8;
-      VMARRAYSP := VMARRAYSP + 1;
+      (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+      IF VMW3677 = VMARRAYSP THEN
+        VMARRAYSP := VMARRAYSP + 1;
+      END_IF;
 
     ELSIF VMCURRENTOPCODE = 81 THEN
       (* OP_STRING (BB): R[a] = pool[b] の複製 (文字列) *)
@@ -5603,14 +9067,212 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       (* 文字列は値スロットに入らない。位置とバイト数だけが入っている *)
       Z3 := VMFSLOTW[(VMCURPOOL) / 4 + VMOPERANDB].SLW0;   (* 文字列領域の位置 (ワード) *)
       Z4 := VMFSLOTW[(VMCURPOOL) / 4 + VMOPERANDB].SLW1;   (* バイト数 *)
-      (* プールの空きスロットを取る。返さないので使い切ったら止まる *)
+      (* プールの空きスロットを決める *)
       IF VMARRAYSP >= 32 THEN
-        VMSTATUS := 3;
-        VMERROR := 10;
-        EXIT;
+        (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+        (* 空き表から配る。32 なら尽きた印 *)
+        VMW3677 := 32;
+        (* アドレスを載せる Z を 1 本借りる *)
+        VMW3681 := Z6;
+        (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+        IF VMW3687 < 32 THEN
+          FOR VMW3676 := VMW3687 TO 31 DO
+            (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+            Z6 := VMW3676 * 52 + 6012;
+            (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+            IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+              VMW3677 := VMW3676;
+            END_IF;
+          END_FOR;
+        END_IF;
+        (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+        VMW3687 := VMW3677 + 1;
+        (* 借りた Z を返す *)
+        Z6 := VMW3681;
+        IF VMW3677 >= 32 THEN
+          (* 空き表も尽きた。**ここで初めて走査する** *)
+          (* --- 回収 (使い切ったときだけ走る) --- *)
+          (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+          VMW3681 := Z6;
+          VMW3682 := Z7;
+          (* 印と走査済みを消す *)
+          FOR VMW3676 := 0 TO 31 DO
+            Z6 := VMW3676 * 52 + 6012;
+            D1Z6 := 0;
+            D2Z6 := 0;
+          END_FOR;
+          (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+          (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+          FOR VMW3676 := 0 TO 379 DO
+            IF VMW3676 < 80 THEN
+              Z7 := VMW3676 * 4 + 4076;
+            ELSE
+              Z7 := (VMW3676 - 80) * 4 + 4812;
+            END_IF;
+            VMW3678 := D0Z7;
+            IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+              IF VMW3678 = 9 THEN
+                (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+                Z6 := (D2Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              ELSIF VMW3678 = 10 THEN
+                (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                IF D1Z7 > 0 THEN
+                  Z6 := (D1Z7 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 10;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* 文字列と配列。値がそのままスロット番号 *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := VMW3678;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+            END_IF;
+          END_FOR;
+          (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+          (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+          IF VMW3679 > 0 THEN
+            Z6 := (VMW3679 - 1) * 52 + 6012;
+            IF D1Z6 = 0 THEN
+              D1Z6 := 8;
+              VMW3680 := 1;
+            END_IF;
+          END_IF;
+          (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+          (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+          (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+          (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+          (* ルート走査で印が付いているので 1 周は回す *)
+          VMW3680 := 1;
+          FOR VMW3683 := 0 TO 31 DO
+            IF VMW3680 <> 0 THEN
+              VMW3680 := 0;
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                VMW3684 := Z6;
+                VMW3678 := D1Z6;
+                IF VMW3678 <> 0 THEN
+                  IF D2Z6 = 0 THEN
+                    D2Z6 := 1;
+                    (* 文字列の中身はバイト列。辿らない *)
+                    IF VMW3678 <> 7 THEN
+                      IF VMW3678 = 10 THEN
+                        (* インスタンス変数は容量いっぱい使う *)
+                        VMW3686 := 12;
+                      ELSE
+                        (* 配列は要素数まで *)
+                        VMW3686 := D0Z6;
+                      END_IF;
+                      (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                      (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                      (* プールの外へ印を書きに行くことがある *)
+                      (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                      IF VMW3686 > 0 THEN
+                        VMW3686 := VMW3686 - 1;
+                        (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                        FOR VMW3685 := 0 TO VMW3686 DO
+                          Z7 := VMW3684 + 4 + VMW3685 * 4;
+                          VMW3678 := D0Z7;
+                          IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                            IF VMW3678 = 9 THEN
+                              (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                              (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                              Z6 := (D2Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                            ELSIF VMW3678 = 10 THEN
+                              (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                              IF D1Z7 > 0 THEN
+                                Z6 := (D1Z7 - 1) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 10;
+                                  VMW3680 := 1;
+                                END_IF;
+                              END_IF;
+                            ELSE
+                              (* 文字列と配列。値がそのままスロット番号 *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := VMW3678;
+                                VMW3680 := 1;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_FOR;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+            END_IF;
+          END_FOR;
+          (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+          VMW3687 := 0;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          Z7 := VMW3682;
+          (* 空き表から配る。32 なら尽きた印 *)
+          VMW3677 := 32;
+          (* アドレスを載せる Z を 1 本借りる *)
+          VMW3681 := Z6;
+          (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+          IF VMW3687 < 32 THEN
+            FOR VMW3676 := VMW3687 TO 31 DO
+              (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+              Z6 := VMW3676 * 52 + 6012;
+              (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+              IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                VMW3677 := VMW3676;
+              END_IF;
+            END_FOR;
+          END_IF;
+          (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+          VMW3687 := VMW3677 + 1;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          IF VMW3677 >= 32 THEN
+            (* 全スロットが生きている。回収しても足りない *)
+            VMSTATUS := 3;
+            VMERROR := 10;
+            EXIT;
+          END_IF;
+        END_IF;
+      ELSE
+        (* まだ順に渡せる *)
+        VMW3677 := VMARRAYSP;
       END_IF;
       IF Z4 > 96 THEN
         (* 1 スロットに収まらない (ホストでも見ているが念のため) *)
@@ -5619,7 +9281,7 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       (* スロットの見出しはバイト数 *)
-      Z5 := VMARRAYSP * 52 + 5816;
+      Z5 := VMW3677 * 52 + 6012;
       D0Z5 := Z4;
       (* ワード単位で写す。並びが同じなので詰め替えは要らない *)
       (* 奇数バイトのときは最後のワードの下位バイトが 0 になる *)
@@ -5627,19 +9289,23 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       IF Z6 > 0 THEN
         Z6 := Z6 - 1;
         FOR Z7 := 0 TO Z6 DO
-          Z8 := Z7 + Z3 + VMIREPTABLE + 7428;
+          Z8 := Z7 + Z3 + VMIREPTABLE + 28672;
           Z2 := Z7 + Z5 + 4;
           D0Z2 := ZR0Z8;
         END_FOR;
       END_IF;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMARRAYSP);   (* スロット番号 *)
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMW3677);   (* スロット番号 *)
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 7;
-      VMARRAYSP := VMARRAYSP + 1;
+      (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+      IF VMW3677 = VMARRAYSP THEN
+        VMARRAYSP := VMARRAYSP + 1;
+      END_IF;
 
     ELSIF VMCURRENTOPCODE = 82 THEN
       (* OP_STRCAT (B): R[a] = R[a] + R[a+1] (文字列を継ぎ足す) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      VMEXT2 := 0;
       IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <> 7 THEN
         VMSTATUS := 3;
         VMERROR := 4;
@@ -5651,9 +9317,9 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         EXIT;
       END_IF;
       Z3 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM));
-      Z3 := Z3 * 52 + 5816;
+      Z3 := Z3 * 52 + 6012;
       Z4 := WORD_TO_INT(DINT_TO_WORD(VMSLOT[VMREGSLOT + VMOPERANDA + 1].SLNUM));
-      Z4 := Z4 * 52 + 5816;
+      Z4 := Z4 * 52 + 6012;
       VMTEMP32L := INT_TO_DINT(D0Z3);
       VMTEMP32BL := INT_TO_DINT(D0Z4);
       (* 1 スロットに収まること *)
@@ -5721,27 +9387,216 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMTEMP32L := VMTEMP32L + VMTEMP32BL;
       D0Z3 := WORD_TO_INT(DINT_TO_WORD(VMTEMP32L));
 
-    ELSE
-      (* 未知のオペコード: エラー *)
-      VMSTATUS := 3;
-      VMERROR := VMCURRENTOPCODE;
-      EXIT;
-
-    END_IF;
-  ELSIF VMCURRENTOPCODE <= 105 THEN
-    (* オペコード 0x53 - 0x69 *)
-    IF VMCURRENTOPCODE = 83 THEN
+    ELSIF VMCURRENTOPCODE = 83 THEN
       (* OP_HASH (BB): R[a] = { R[a] => R[a+1], .. } (b 組) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
-      (* ハッシュは配列 2 本。空きスロットが 2 つ要る *)
-      Z2 := VMARRAYSP + 1;
-      IF Z2 >= 32 THEN
-        VMSTATUS := 3;
-        VMERROR := 10;
-        EXIT;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
+      (* ハッシュは配列 2 本。**別々に取る。** 回収が返すスロットは連続しない *)
+      (* プールの空きスロットを決める *)
+      IF VMARRAYSP >= 32 THEN
+        (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+        (* 空き表から配る。32 なら尽きた印 *)
+        VMW3677 := 32;
+        (* アドレスを載せる Z を 1 本借りる *)
+        VMW3681 := Z6;
+        (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+        IF VMW3687 < 32 THEN
+          FOR VMW3676 := VMW3687 TO 31 DO
+            (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+            Z6 := VMW3676 * 52 + 6012;
+            (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+            IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+              VMW3677 := VMW3676;
+            END_IF;
+          END_FOR;
+        END_IF;
+        (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+        VMW3687 := VMW3677 + 1;
+        (* 借りた Z を返す *)
+        Z6 := VMW3681;
+        IF VMW3677 >= 32 THEN
+          (* 空き表も尽きた。**ここで初めて走査する** *)
+          (* --- 回収 (使い切ったときだけ走る) --- *)
+          (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+          VMW3681 := Z6;
+          VMW3682 := Z7;
+          (* 印と走査済みを消す *)
+          FOR VMW3676 := 0 TO 31 DO
+            Z6 := VMW3676 * 52 + 6012;
+            D1Z6 := 0;
+            D2Z6 := 0;
+          END_FOR;
+          (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+          (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+          FOR VMW3676 := 0 TO 379 DO
+            IF VMW3676 < 80 THEN
+              Z7 := VMW3676 * 4 + 4076;
+            ELSE
+              Z7 := (VMW3676 - 80) * 4 + 4812;
+            END_IF;
+            VMW3678 := D0Z7;
+            IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+              IF VMW3678 = 9 THEN
+                (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+                Z6 := (D2Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              ELSIF VMW3678 = 10 THEN
+                (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                IF D1Z7 > 0 THEN
+                  Z6 := (D1Z7 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 10;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* 文字列と配列。値がそのままスロット番号 *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := VMW3678;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+            END_IF;
+          END_FOR;
+          (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+          (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+          IF VMW3679 > 0 THEN
+            Z6 := (VMW3679 - 1) * 52 + 6012;
+            IF D1Z6 = 0 THEN
+              D1Z6 := 8;
+              VMW3680 := 1;
+            END_IF;
+          END_IF;
+          (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+          (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+          (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+          (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+          (* ルート走査で印が付いているので 1 周は回す *)
+          VMW3680 := 1;
+          FOR VMW3683 := 0 TO 31 DO
+            IF VMW3680 <> 0 THEN
+              VMW3680 := 0;
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                VMW3684 := Z6;
+                VMW3678 := D1Z6;
+                IF VMW3678 <> 0 THEN
+                  IF D2Z6 = 0 THEN
+                    D2Z6 := 1;
+                    (* 文字列の中身はバイト列。辿らない *)
+                    IF VMW3678 <> 7 THEN
+                      IF VMW3678 = 10 THEN
+                        (* インスタンス変数は容量いっぱい使う *)
+                        VMW3686 := 12;
+                      ELSE
+                        (* 配列は要素数まで *)
+                        VMW3686 := D0Z6;
+                      END_IF;
+                      (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                      (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                      (* プールの外へ印を書きに行くことがある *)
+                      (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                      IF VMW3686 > 0 THEN
+                        VMW3686 := VMW3686 - 1;
+                        (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                        FOR VMW3685 := 0 TO VMW3686 DO
+                          Z7 := VMW3684 + 4 + VMW3685 * 4;
+                          VMW3678 := D0Z7;
+                          IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                            IF VMW3678 = 9 THEN
+                              (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                              (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                              Z6 := (D2Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                            ELSIF VMW3678 = 10 THEN
+                              (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                              IF D1Z7 > 0 THEN
+                                Z6 := (D1Z7 - 1) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 10;
+                                  VMW3680 := 1;
+                                END_IF;
+                              END_IF;
+                            ELSE
+                              (* 文字列と配列。値がそのままスロット番号 *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := VMW3678;
+                                VMW3680 := 1;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_FOR;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+            END_IF;
+          END_FOR;
+          (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+          VMW3687 := 0;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          Z7 := VMW3682;
+          (* 空き表から配る。32 なら尽きた印 *)
+          VMW3677 := 32;
+          (* アドレスを載せる Z を 1 本借りる *)
+          VMW3681 := Z6;
+          (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+          IF VMW3687 < 32 THEN
+            FOR VMW3676 := VMW3687 TO 31 DO
+              (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+              Z6 := VMW3676 * 52 + 6012;
+              (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+              IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                VMW3677 := VMW3676;
+              END_IF;
+            END_FOR;
+          END_IF;
+          (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+          VMW3687 := VMW3677 + 1;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          IF VMW3677 >= 32 THEN
+            (* 全スロットが生きている。回収しても足りない *)
+            VMSTATUS := 3;
+            VMERROR := 10;
+            EXIT;
+          END_IF;
+        END_IF;
+      ELSE
+        (* まだ順に渡せる *)
+        VMW3677 := VMARRAYSP;
       END_IF;
       IF VMOPERANDB > 12 THEN
         (* 1 スロットの容量を超える組の数 *)
@@ -5749,11 +9604,220 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         VMERROR := 10;
         EXIT;
       END_IF;
-      (* 鍵の配列と値の配列の見出し *)
-      Z2 := VMARRAYSP * 52 + 5816;
-      Z3 := Z2 + 52;
-      D0Z2 := VMOPERANDB;
-      D0Z3 := VMOPERANDB;
+      (* 鍵の配列の見出し。**要素数は 0 にしておく。** *)
+      (* まだ中身を写していないので、回収に要素を見せない *)
+      Z2 := VMW3677 * 52 + 6012;
+      D0Z2 := 0;
+      (* **レジスタへ書くまで守る。** 2 本目の確保が回収を起こしたとき、 *)
+      (* 1 本目はまだどのレジスタからも届かない *)
+      VMW3679 := VMW3677 + 1;
+      (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+      IF VMW3677 = VMARRAYSP THEN
+        VMARRAYSP := VMARRAYSP + 1;
+      END_IF;
+      (* 値の配列の見出し。ここでも回収が走り得る *)
+      (* プールの空きスロットを決める *)
+      IF VMARRAYSP >= 32 THEN
+        (* 順に渡すぶんは尽きた。前の走査が残した空き表から配る *)
+        (* 空き表から配る。32 なら尽きた印 *)
+        VMW3677 := 32;
+        (* アドレスを載せる Z を 1 本借りる *)
+        VMW3681 := Z6;
+        (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+        IF VMW3687 < 32 THEN
+          FOR VMW3676 := VMW3687 TO 31 DO
+            (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+            Z6 := VMW3676 * 52 + 6012;
+            (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+            IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+              VMW3677 := VMW3676;
+            END_IF;
+          END_FOR;
+        END_IF;
+        (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+        VMW3687 := VMW3677 + 1;
+        (* 借りた Z を返す *)
+        Z6 := VMW3681;
+        IF VMW3677 >= 32 THEN
+          (* 空き表も尽きた。**ここで初めて走査する** *)
+          (* --- 回収 (使い切ったときだけ走る) --- *)
+          (* アドレスを載せる Z を 2 本借りる。確保の場所ごとに空きが違う *)
+          VMW3681 := Z6;
+          VMW3682 := Z7;
+          (* 印と走査済みを消す *)
+          FOR VMW3676 := 0 TO 31 DO
+            Z6 := VMW3676 * 52 + 6012;
+            D1Z6 := 0;
+            D2Z6 := 0;
+          END_FOR;
+          (* ルート。レジスタ全 80 個と汎用グローバル 300 個 *)
+          (* **窓ではなく物理的な全レジスタ。** 外側のフレームの値も生きている *)
+          FOR VMW3676 := 0 TO 379 DO
+            IF VMW3676 < 80 THEN
+              Z7 := VMW3676 * 4 + 4076;
+            ELSE
+              Z7 := (VMW3676 - 80) * 4 + 4812;
+            END_IF;
+            VMW3678 := D0Z7;
+            IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+              IF VMW3678 = 9 THEN
+                (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+                Z6 := (D2Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := 8;
+                  VMW3680 := 1;
+                END_IF;
+              ELSIF VMW3678 = 10 THEN
+                (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                IF D1Z7 > 0 THEN
+                  Z6 := (D1Z7 - 1) * 52 + 6012;
+                  IF D1Z6 = 0 THEN
+                    D1Z6 := 10;
+                    VMW3680 := 1;
+                  END_IF;
+                END_IF;
+              ELSE
+                (* 文字列と配列。値がそのままスロット番号 *)
+                Z6 := (D1Z7) * 52 + 6012;
+                IF D1Z6 = 0 THEN
+                  D1Z6 := VMW3678;
+                  VMW3680 := 1;
+                END_IF;
+              END_IF;
+            END_IF;
+          END_FOR;
+          (* 確保してレジスタへ書くまでのスロット。**まだどこからも届かない** *)
+          (* 1 つの命令で 2 つ取るところ (ハッシュ) で要る。0 なら無し *)
+          IF VMW3679 > 0 THEN
+            Z6 := (VMW3679 - 1) * 52 + 6012;
+            IF D1Z6 = 0 THEN
+              D1Z6 := 8;
+              VMW3680 := 1;
+            END_IF;
+          END_IF;
+          (* 到達性を伝播する。印の付いたスロットの中身も辿る *)
+          (* **印が増えなくなったら空回りします。** 最悪 32 周 *)
+          (* **BREAK は使いません。** 命令ループの BREAK と違って内側の FOR を *)
+          (* 抜けるだけですが、エラーの BREAK と見分けが付かなくなります *)
+          (* ルート走査で印が付いているので 1 周は回す *)
+          VMW3680 := 1;
+          FOR VMW3683 := 0 TO 31 DO
+            IF VMW3680 <> 0 THEN
+              VMW3680 := 0;
+              FOR VMW3676 := 0 TO 31 DO
+                Z6 := VMW3676 * 52 + 6012;
+                (* 見出しのアドレスを覚える。印を付けるときに Z6 が壊れる *)
+                VMW3684 := Z6;
+                VMW3678 := D1Z6;
+                IF VMW3678 <> 0 THEN
+                  IF D2Z6 = 0 THEN
+                    D2Z6 := 1;
+                    (* 文字列の中身はバイト列。辿らない *)
+                    IF VMW3678 <> 7 THEN
+                      IF VMW3678 = 10 THEN
+                        (* インスタンス変数は容量いっぱい使う *)
+                        VMW3686 := 12;
+                      ELSE
+                        (* 配列は要素数まで *)
+                        VMW3686 := D0Z6;
+                      END_IF;
+                      (* **要素数 0 では 1 つも見ない。** 書いていない要素を値スロットと *)
+                      (* して読むと、前に入っていた文字列のバイト列が型タグに見え、 *)
+                      (* プールの外へ印を書きに行くことがある *)
+                      (* 符号なしなので 0 - 1 が 65535 になるのも同じ理由で避ける *)
+                      IF VMW3686 > 0 THEN
+                        VMW3686 := VMW3686 - 1;
+                        (* 要素は値スロットの並び。ルートと同じ手で印を付ける *)
+                        FOR VMW3685 := 0 TO VMW3686 DO
+                          Z7 := VMW3684 + 4 + VMW3685 * 4;
+                          VMW3678 := D0Z7;
+                          IF (VMW3678 >= 7) AND (VMW3678 <= 10) THEN
+                            IF VMW3678 = 9 THEN
+                              (* 鍵と値で 2 本。**どちらも配列として印を付ける。** *)
+                              (* 中身が値スロットの並びで、読み方はふつうの配列と同じ *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                              Z6 := (D2Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := 8;
+                                VMW3680 := 1;
+                              END_IF;
+                            ELSIF VMW3678 = 10 THEN
+                              (* **値は スロット + 1。** 0 は main でスロットを持たない *)
+                              IF D1Z7 > 0 THEN
+                                Z6 := (D1Z7 - 1) * 52 + 6012;
+                                IF D1Z6 = 0 THEN
+                                  D1Z6 := 10;
+                                  VMW3680 := 1;
+                                END_IF;
+                              END_IF;
+                            ELSE
+                              (* 文字列と配列。値がそのままスロット番号 *)
+                              Z6 := (D1Z7) * 52 + 6012;
+                              IF D1Z6 = 0 THEN
+                                D1Z6 := VMW3678;
+                                VMW3680 := 1;
+                              END_IF;
+                            END_IF;
+                          END_IF;
+                        END_FOR;
+                      END_IF;
+                    END_IF;
+                  END_IF;
+                END_IF;
+              END_FOR;
+            END_IF;
+          END_FOR;
+          (* **印はここから空き表になる。** しおりを先頭へ戻す *)
+          VMW3687 := 0;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          Z7 := VMW3682;
+          (* 空き表から配る。32 なら尽きた印 *)
+          VMW3677 := 32;
+          (* アドレスを載せる Z を 1 本借りる *)
+          VMW3681 := Z6;
+          (* しおりが上限なら空き表は空。FOR の始点が終点を越えないようにする *)
+          IF VMW3687 < 32 THEN
+            FOR VMW3676 := VMW3687 TO 31 DO
+              (* 見出しのアドレスは毎周載せる。見つかった後も載せるが、Z6 は返す *)
+              Z6 := VMW3676 * 52 + 6012;
+              (* **まだ見つかっていない** かつ **印が無い**。2 つを AND で 1 つの IF に *)
+              IF (VMW3677 >= 32) AND (D1Z6 = 0) THEN
+                VMW3677 := VMW3676;
+              END_IF;
+            END_FOR;
+          END_IF;
+          (* しおりを次へ。見つからなければ上限の先 = 空き表は空 *)
+          VMW3687 := VMW3677 + 1;
+          (* 借りた Z を返す *)
+          Z6 := VMW3681;
+          IF VMW3677 >= 32 THEN
+            (* 全スロットが生きている。回収しても足りない *)
+            VMSTATUS := 3;
+            VMERROR := 10;
+            EXIT;
+          END_IF;
+        END_IF;
+      ELSE
+        (* まだ順に渡せる *)
+        VMW3677 := VMARRAYSP;
+      END_IF;
+      Z3 := VMW3677 * 52 + 6012;
+      D0Z3 := 0;
+      (* 順に渡したぶんだけ進める。回収で返ってきたスロットでは進めない *)
+      IF VMW3677 = VMARRAYSP THEN
+        VMARRAYSP := VMARRAYSP + 1;
+      END_IF;
       (* 組を写す。組の数 0 (空ハッシュ) では引き算もしない *)
       IF VMOPERANDB > 0 THEN
         Z4 := VMOPERANDB - 1;
@@ -5768,11 +9832,15 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
           VMSLOT[(Z7 - 4000) / 4].SLTAG := VMSLOT[(Z6 - 4000) / 4].SLTAG;
         END_FOR;
       END_IF;
-      VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 := VMARRAYSP;   (* 鍵の配列 *)
-      Z2 := VMARRAYSP + 1;
-      VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 := Z2;   (* 値の配列 *)
+      (* 写し終えたので要素数を入れる *)
+      D0Z2 := VMOPERANDB;
+      D0Z3 := VMOPERANDB;
+      (* 鍵の配列の番号は守っていたところから戻す (スロット + 1) *)
+      VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 := VMW3679 - 1;   (* 鍵の配列 *)
+      VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 := VMW3677;   (* 値の配列 *)
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 9;
-      VMARRAYSP := Z2 + 1;
+      (* レジスタから届くようになったので守りを解く *)
+      VMW3679 := 0;
 
     ELSIF VMCURRENTOPCODE = 87 THEN
       (* OP_BLOCK (BB): R[a] = 子 irep b から作ったブロック *)
@@ -5780,6 +9848,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       (* 実行中の irep の最初の子の番号に、親から見た子の番号を足す *)
       Z3 := VMCURIREP * 8 + VMIREPTABLE;
       Z4 := Z3 + 5;
@@ -5804,6 +9880,14 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       (* 実行中の irep の最初の子の番号に、親から見た子の番号を足す *)
       Z3 := VMCURIREP * 8 + VMIREPTABLE;
       Z4 := Z3 + 5;
@@ -5818,12 +9902,119 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       VMSLOTW[VMREGSLOT + VMOPERANDA].SLW1 := -1;   (* メソッドは外側を見ない *)
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 12;
 
+    ELSIF VMCURRENTOPCODE = 92 THEN
+      (* OP_CLASS (BB): R[a] = クラス symbols[b] *)
+      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
+      (* シンボル表参照 (4ワード/エントリ) *)
+      Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
+      Z5 := ZR0Z3;   (* メソッド番号 *)
+      Z7 := Z3 + 2;
+      Z8 := ZR0Z7;   (* 引数の数 *)
+      Z7 := Z3 + 3;
+      Z4 := ZR0Z7;   (* シンボル種別 *)
+      IF Z4 <> 6 THEN
+        (* クラス名でないシンボルを定数として読もうとした *)
+        VMSTATUS := 3;
+        VMERROR := 3;
+        EXIT;
+      END_IF;
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(Z5);   (* クラス番号 *)
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 13;
+
+    ELSE
+      (* 未知のオペコード: エラー *)
+      VMSTATUS := 3;
+      VMERROR := VMCURRENTOPCODE;
+      EXIT;
+
+    END_IF;
+  ELSIF VMCURRENTOPCODE <= 105 THEN
+    (* オペコード 0x5D - 0x69 *)
+    IF VMCURRENTOPCODE = 94 THEN
+      (* OP_EXEC (BB): クラス本体 (子 irep b) を R[a] を self として実行 *)
+      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
+      (* 実行中の irep の最初の子の番号に、親から見た子の番号を足す *)
+      Z3 := VMCURIREP * 8 + VMIREPTABLE;
+      Z4 := Z3 + 5;
+      VMTEMP32 := ZR0Z4 + VMOPERANDB;
+      IF VMTEMP32 >= VMNUMIREPS THEN
+        (* 指す先の irep が無い *)
+        VMSTATUS := 3;
+        VMERROR := 7;
+        EXIT;
+      END_IF;
+      Z5 := VMTEMP32;   (* クラス本体の irep *)
+      IF VMFRAMESP >= 16 THEN
+        (* 呼び出しが深すぎる。PLC はメモリ固定なので上限で止めるしかない *)
+        VMSTATUS := 3;
+        VMERROR := 5;
+        EXIT;
+      END_IF;
+      (* 戻り先を積む *)
+      Z3 := VMFRAMESP * 10 + 396 + Z9;
+      D0Z3 := VMPC;
+      D1Z3 := VMCURIREP;
+      D2Z3 := VMREGBASE;
+      D4Z3 := -1;
+      D5Z3 := 0;
+      (* レジスタ窓をずらす。呼ばれた側の R[0] が呼んだ側の R[a] *)
+      VMREGBASE := VMREGBASE + VMOPERANDA * 4;
+      D3Z3 := VMREGBASE;   (* このフレームの窓 (OP_GETUPVAR が見る) *)
+      VMFRAMESP := VMFRAMESP + 1;
+      VMCALLARGC := 0;
+      VMCURIREP := Z5;
+      (* IREP テーブルから実行中の irep の情報を写す *)
+      Z1 := Z5 * 8 + VMIREPTABLE;
+      VMCURBYTECODE := ZR0Z1;
+      VMBYTECODELEN := ZR1Z1;
+      VMCURPOOL := ZR2Z1;
+      VMCURSYMBOLS := ZR3Z1;
+      VMNREGS := ZR4Z1;
+      (* レジスタ窓が領域からはみ出さないこと *)
+      VMTEMP32 := VMREGBASE + VMNREGS * 4;
+      IF VMTEMP32 > 396 THEN
+        VMSTATUS := 3;
+        VMERROR := 5;
+        EXIT;
+      END_IF;
+      VMPC := 0;
+
     ELSIF VMCURRENTOPCODE = 95 THEN
       (* OP_DEF (BB): メソッド表に symbols[b] = R[a+1] を登録 *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMOPERANDB := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
+      IF VMEXT2 <> 0 THEN
+        (* OP_EXT2: b は 2 バイト (上位が先) *)
+        Z3 := VMOPERANDB;
+        Z4 := VMCODE[VMPC + VMCURBYTECODE];
+        VMPC := VMPC + 1;
+        VMOPERANDB := Z3 * 256 + Z4;
+      END_IF;
+      VMEXT2 := 0;
       (* シンボル表参照 (4ワード/エントリ) *)
       Z3 := VMOPERANDB * 4 + VMCURSYMBOLS;
       Z5 := ZR0Z3;   (* メソッド番号 *)
@@ -5849,22 +10040,44 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         VMERROR := 3;
         EXIT;
       END_IF;
-      (* メソッド表 (ID => 本体の irep 番号) *)
-      Z3 := Z5 + 552 + Z9;
+      (* メソッド表 (クラス × 名前 => 本体の irep 番号) *)
+      (* 探索の行。レシーバのクラス (main は 0 行目) *)
+      Z6 := 0;
+      IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 13 THEN
+        Z6 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+      END_IF;
+      IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 10 THEN
+        (* オブジェクトは見出しのクラス番号。値は スロット + 1 (0 は main) *)
+        IF VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 <> 0 THEN
+          Z6 := (VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 - 1) * 52 + 6012;
+          Z6 := D0Z6;
+        END_IF;
+      END_IF;
+      Z6 := Z6 * 32;
+      Z3 := Z6 + Z5 + 556 + Z9;
       D0Z3 := VMSLOTW[VMREGSLOT + VMOPERANDA + 1].SLW0;
       (* OP_DEF の戻り値はメソッド名の Symbol。トップレベルでは捨てられる *)
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMOPERANDB);
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 6;
 
     ELSIF VMCURRENTOPCODE = 99 THEN
-      (* OP_TCLASS (B): R[a] = 定義先クラス (トップレベルは main) *)
+      (* OP_TCLASS (B): R[a] = 定義先クラス (self。トップレベルは main) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 10;
+      VMEXT2 := 0;
+      (* 定義先は self。クラス本体ではそのクラス、トップレベルでは main *)
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[VMREGSLOT + 0].SLNUM;
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := VMSLOT[VMREGSLOT + 0].SLTAG;
+
+    ELSIF VMCURRENTOPCODE = 103 THEN
+      (* OP_EXT2 (Z): 次の命令のオペランド b を 2 バイトで読む *)
+      VMEXT2 := 0;
+      (* 次の命令の b は 2 バイト (mruby の OP_EXT2) *)
+      VMEXT2 := 1;
 
     ELSIF VMCURRENTOPCODE = 105 THEN
       (* OP_STOP (Z): VM 停止 *)
+      VMEXT2 := 0;
       VMSTATUS := 2;
       EXIT;
 

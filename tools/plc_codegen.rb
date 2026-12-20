@@ -8,6 +8,8 @@ require_relative "vm_constants"
 require_relative "memory_layout"
 require_relative "device_syntax"
 require_relative "disasm"
+require_relative "array_new_check"
+require_relative "features"
 require "set"
 require "plc_access"
 
@@ -23,13 +25,20 @@ module FaRuby
     # encoding はソースの文字コード (ENCODING_*)。バイト列の変換には使わず、
     # `length` と `[]` が文字の切れ目を見つけるために VM へ渡すだけです。
     def initialize(irep, steps_per_cycle: 50, layout: MemoryLayout.default,
-                   encoding: ENCODING_UTF8, device_syntax: DeviceSyntax.keyence)
+                   encoding: ENCODING_UTF8, device_syntax: DeviceSyntax.keyence,
+                   features: Features.all)
       @irep = irep
       @steps_per_cycle = steps_per_cycle
       @layout = layout
       @encoding = encoding
       @device_syntax = device_syntax
+      @features = features
     end
+
+    # この機種に載せる機能 (tools/features.rb)
+    #
+    # **外した機能を使っていたら転送の前に止めます。**
+    attr_reader :features
 
     # Ruby プログラムに書いたデバイスの読み方
     #
@@ -62,13 +71,22 @@ module FaRuby
       check_limit("レジスタ数", list.map(&:nregs).max, layout.max_regs)
       check_limit("バイトコード長", list.sum(&:ilen), layout.max_bytecode)
       check_limit("定数プールのエントリ数", list.sum { |i| i.pool.size }, layout.max_pool)
+      # **シンボル表は全 irep ぶんをまとめた 1 本です。** 1 つの irep が
+      # 全部を使うこともできます (`OP_EXT2` を実装したので 256 の壁は無い)
       check_limit("シンボル数", list.sum { |i| i.symbols.size }, layout.max_symbols)
-      check_symbols_per_irep(list)
       check_undefined_methods(list)
+      # **`::` を先に見ます。** 畳めなかった `A::B::L` は「代入が無い」の
+      # 形でも引っ掛かりますが (`A::B` を読んでいることになる)、そちらの
+      # 文面では何を直せばよいか分かりません
+      check_scoped_constants
       check_read_only_variables(list)
+      check_features(list)
+      check_array_new_sizes
       # メソッド表は ID で引くため、名前の数だけ枠が要る。溢れると表の外を
       # 読み書きしてしまうので、転送する前にここで止める
       check_limit("名前の数", method_ids.size, layout.max_methods)
+      # 0 行目はトップレベル (`main`) なので、クラスは max_classes - 1 まで
+      check_limit("クラスの数", class_numbers.size + 1, layout.max_classes)
       check_limit("文字列定数のワード数", string_constant_words, layout.max_string_words)
       # 汎用グローバル変数 (`$foo` と `@foo`) の枠。**溢れると配列プールに重なり、
       # 配列を壊しながら動きます。** 他の領域と同じく転送する前に止めます
@@ -76,32 +94,175 @@ module FaRuby
       self
     end
 
-    # 1 つの irep が持てる名前の数
-    #
-    # **オペランドが 1 バイトなので 256 までです。** これを超えると mruby は
-    # `OP_EXT2` を置いてオペランドを 2 バイトにします (実測: 256 個目の
-    # `$v256 = 256` から出ます)。faRuby は `OP_EXT*` を実装していないので、
-    # 通すと実行時に「未知のオペコード 103」で止まります。
-    #
-    # **数えるのは irep ごと**です。オペランドはその irep のシンボル表の
-    # 何番目かを指すので、メソッドに分ければ合計はこれを超えられます。
-    MAX_SYMBOLS_PER_IREP = 256
+# このプログラムが使っている、この機種に無い機能
+#
+# **設定を見て答えます** (`features`)。全機能の機種では必ず空です。
+#
+# 見るのは **命令と組み込みメソッドの名前**で、どちらもバイトコードに
+# 残るのでソースを読み直す必要はありません。
+#
+# **メソッドは機能に帰着させません。** `length` は配列もハッシュも文字列も
+# 使うので、どの型のつもりで書いたかはバイトコードから決まりません。
+# 名前をそのまま挙げます。
+def unsupported_features(ireps = irep_entries.map { |e| e[:irep] })
+  return [] if features.all?
 
-    def check_symbols_per_irep(ireps)
-      over = ireps.each_with_index.find { |irep, _| irep.symbols.size > MAX_SYMBOLS_PER_IREP }
-      return unless over
+  used = Set.new
+  ireps.each do |irep|
+    Disassembler.new(irep).disassemble.each do |inst|
+      used << inst[:name]
+      next unless CALL_OPCODES.include?(inst[:name])
 
-      irep, index = over
-      raise CodegenError,
-            "#{index.zero? ? 'トップレベル' : "irep #{index}"}の名前が多すぎます " \
-            "(#{irep.symbols.size} > #{MAX_SYMBOLS_PER_IREP})。" \
-            "**1 つの irep が持てる名前は 256 までです** " \
-            "(mruby がオペランドを 2 バイトにする `OP_EXT2` を出し、faRuby は" \
-            "それを実装していません)。メソッドに分けてください"
+      name = irep.symbols[inst[:operands][1].to_i]
+      used << :"method:#{name}" if name
     end
+  end
+
+  # 命令は 1 つの機能のものなので、何を使ったか言い切れる
+  parts = features.disabled.select do |feature|
+    Features::OPCODES.fetch(feature, []).any? { |op| used.include?(op) }
+  end.map { |f| Features::EXAMPLES.fetch(f) }
+  methods = features.removed_methods.select { |m| used.include?(:"method:#{m}") }
+  parts << "外した型のメソッド (#{methods.join(', ')})" unless methods.empty?
+  parts
+end
+
+# 外した機能を使っていないか
+#
+# **実機で「未知のオペコード」にはしません。** 転送してから止まるのでは
+# 気づくのが遅すぎます。機能を外した機種 (MELSEC Q など) に、その機能を
+# 使ったプログラムを送ろうとしたら、ここで止めます。
+    # 畳めなかった `::` の形
+    #
+    # **`C::LIMIT` は通ります。** `MrbParser` が `OP_GETCONST` の 1 つの名前
+    # (`"C::LIMIT"`) に畳むので、ここに来るのは**相手のクラスがコンパイル時に
+    # 決まらなかったもの**だけです。
+    #
+    # | 書き方 | |
+    # |---|---|
+    # | `C::LIMIT` | 畳める |
+    # | `A::B::LIMIT` | **畳めない** (入れ子のクラスは未対応) |
+    # | `k = C; k::LIMIT` | **畳めない** (レジスタの中身は実行時に決まる) |
+    #
+    # **実行時の「未知のオペコード 31」で気づくのは遅すぎます。**
+    # `Array.new(20)` のように大きさが書いてあれば、転送する前に止める
+    #
+    # **実行時にも止まります** (`ERROR=10`)。ここで見るのは、定数なら
+    # PLC へ送る前に分かるからです。**変数の大きさは見えません。**
+    def check_array_new_sizes
+      ArrayNewSizes.scan(irep_entries.map { |entry| entry[:irep] }).each do |found|
+        next if found[:size] >= 0 && found[:size] <= layout.max_array_len
+
+        form = found[:block] ? "Array.new(#{found[:size]}) { }" : "Array.new(#{found[:size]})"
+        raise CodegenError,
+              "#{form} は 1 スロットに収まりません。" \
+              "この機種の上限は #{layout.max_array_len} 要素です"
+      end
+    end
+
+    def check_scoped_constants
+      names = symbol_operands_of(%i[OP_GETMCNST OP_SETMCNST]).uniq
+      return if names.empty?
+
+      raise CodegenError,
+            "#{names.join(' / ')} を読む相手のクラスが決まりません。" \
+            "**`C::LIMIT` のように、クラスの名前を直接書いてください。** " \
+            "入れ子のクラス (`A::B::LIMIT`) と変数ごしの `k::LIMIT` は" \
+            "対応していません (doc/roadmap.md)"
+    end
+
+def check_features(ireps)
+  parts = unsupported_features(ireps)
+  return if parts.empty?
+
+  raise FeatureError,
+        "この機種では#{parts.join(' と ')}を使えません。" \
+        "**プログラム容量が足りないため設定で外しています** " \
+        "(#{features.disabled.join(' / ')} が無効。faruby.yml の features)。" \
+        "doc/melsec.md"
+end
+
+    # **1 つの irep が持てる名前に別の上限はありません。**
+    #
+    # mruby は 256 個目の名前から前置命令 `OP_EXT2` を出してオペランドを
+    # 2 バイトにします (実測: `$v256 = 256` から)。VM が旗を見て 2 バイト目を
+    # 読むようにしたので (`tools/opcode_table.rb` の 0x67、
+    # `MemoryLayout::OFFSET_EXT2`)、**残るのはシンボル表の大きさだけ**です。
+    #
+    # **`OP_EXT1` / `OP_EXT3` は実装していません。** あちらが広げる a は
+    # レジスタ番号で、`max_regs` を超える形は faRuby では作れないためです。
 
     # メソッド呼び出しの命令。どれもオペランド b がメソッド名
     CALL_OPCODES = %i[OP_SEND OP_SSEND OP_SENDB OP_SSENDB].freeze
+
+    # 定数 (クラス) を指す命令。どれもオペランド b がクラス名
+    # **クラス名は `OP_CLASS` だけから集めます。**
+    #
+    # 以前は `OP_GETCONST` も見ていました。定数の読みも `OP_GETCONST` なので、
+    # **`FOO = 7` の `FOO` がクラスとして登録され、`$DM0 = FOO` が 7 ではなく
+    # クラス番号の 1 を書いていました** (エラーも出ません)。
+    #
+    # faRuby にクラスを外から持ち込む経路はなく、クラスは必ず同じプログラムの
+    # `class X` で定義されるので、定義の命令だけ見れば足ります。
+    CLASS_OPCODES = %i[OP_CLASS].freeze
+
+    # 定数が出てくる命令
+CONST_OPCODES = %i[OP_GETCONST OP_SETCONST].freeze
+
+# ブロックを渡さない呼び出し。恒等ブロックが要るかを探すのに使う
+PLAIN_SEND_OPCODES = %i[OP_SEND OP_SSEND].freeze
+
+# ブロック無しで呼べる述語の名前
+PREDICATE_NAMES =
+  BUILTIN_METHODS.select { |_, (code, _)| PREDICATE_METHODS.include?(code) }
+                 .keys.freeze
+
+# 恒等ブロックのレジスタ数。R[0] (レシーバ) と R[1] (要素) で足りる
+IDENTITY_BLOCK_NREGS = 2
+
+# `OP_RETURN` のオペコード。恒等ブロックの中身を組み立てるのに使う
+OP_RETURN_CODE =
+  OpcodeTable::MRUBY_OPCODES.find { |_, (name, _)| name == :OP_RETURN }.first
+
+    # プログラムに出てくるクラス名 => クラス番号
+    #
+    # **クラスはコンパイル時に分かります。** `OP_CLASS` のオペランドから名前を
+    # 集め、出てきた順に 1 から番号を振ります。
+    # **0 番はトップレベル (`main`)** で、上位の `def` もそこに入ります。
+    def class_numbers
+      @class_numbers ||= symbol_operands_of(CLASS_OPCODES).each_with_object({}) do |name, acc|
+        acc[name] ||= acc.size + 1
+      end
+    end
+
+    # 利用者の定数の名前
+    #
+    # **クラス名を引いた残りです。** `OP_GETCONST` はクラスの参照にも定数の
+    # 読みにも出るので、`class X` で定義された名前を除いて分けます。
+    # `FARUBY_` で始まるものは設定なので別扱いです。
+    #
+    # **入れ子は見ません。** `C::LIMIT` (`OP_GETMCNST`) は未対応で、
+    # 名前は 1 つの空間を分け合います。2 つのクラスが同じ名前の定数を
+    # 持つと同じ枠になります (doc/roadmap.md)。
+    # **組み込みクラスの名前は外します** (`Array` / `Hash`)。外さないと
+    # 未代入の値スロットになり、`Array.new` が型違いで止まります
+    def constant_names
+      @constant_names ||=
+        (symbol_operands_of(CONST_OPCODES).uniq - class_numbers.keys -
+         BUILTIN_CLASSES.keys)
+        .reject { |name| name.start_with?(SETTING_PREFIX) }
+    end
+
+    # その命令のシンボルオペランドを全 irep から集める
+    def symbol_operands_of(opcodes)
+      irep_entries.flat_map { |entry|
+        Disassembler.new(entry[:irep]).disassemble.filter_map do |inst|
+          next unless opcodes.include?(inst[:name])
+
+          entry[:irep].symbols[inst[:operands][1].to_i]
+        end
+      }.compact
+    end
 
     # 呼んでいるのに `def` がどこにも無いメソッド
     #
@@ -133,18 +294,45 @@ module FaRuby
       missing = called.keys - defined_names
       return if missing.empty?
 
+      # **ファイルを読もうとしている呼び出しは先に見ます。** 「`def` が
+      # どこにもありません」では何を直せばよいか分かりません
+      check_load_methods(missing)
+
       raise CodegenError,
             "定義されていないメソッドを呼んでいます (#{missing.join(', ')})。" \
             "**`def` がどこにもありません。** 綴りを確かめてください " \
             "(実行すると ERROR=3 で止まります)"
     end
 
+    # ファイルを読み込もうとしている呼び出し
+    #
+    # **mruby に `require` はありません。** mrbc は通してしまうので、ここまで
+    # 来て「定義されていないメソッド」になります。分け方そのものは用意して
+    # あるので、文面で案内します (tools/source_set.rb)
+    LOAD_METHODS = %w[require require_relative load].freeze
+
+    def check_load_methods(missing)
+      found = missing & LOAD_METHODS
+      return if found.empty?
+
+      raise CodegenError,
+            "#{found.join(' / ')} は使えません。" \
+            "**mruby にファイルの読み込みはありません。** 分けたファイルは" \
+            "プログラムの先頭の `# library:` 行に並べてください " \
+            "(README.md の「プログラムを分ける」)"
+    end
+
     # 変数の読み書きの命令。どれもオペランド b が名前
     #
     # `@foo` (OP_GETIV / OP_SETIV) と `$foo` (OP_GETGV / OP_SETGV) は同じ枠を
-    # 分け合うので、読み書きもまとめて数えます
-    READ_OPCODES  = %i[OP_GETGV OP_GETIV].freeze
-    WRITE_OPCODES = %i[OP_SETGV OP_SETIV].freeze
+    # 分け合うので、読み書きもまとめて数えます。
+    #
+    # **定数も入れています** (`OP_GETCONST` / `OP_SETCONST`)。クラス名も
+    # 設定定数も同じ命令で来ますが、**汎用グローバルの枠を取ったものだけ**を
+    # 見るので混ざりません。クラスの中で定義した定数を外から素の名前で
+    # 読んでいるプログラムが、ここで止まります。
+    READ_OPCODES  = %i[OP_GETGV OP_GETIV OP_GETCONST].freeze
+    WRITE_OPCODES = %i[OP_SETGV OP_SETIV OP_SETCONST].freeze
 
     # 読むだけで、どこにも代入が無い変数
     #
@@ -178,8 +366,102 @@ module FaRuby
       raise CodegenError,
             "代入されていない変数を読んでいます (#{missing.join(', ')})。" \
             "**どこにも代入がないので必ず nil になります。** 綴りを確かめて" \
-            "ください (デバイスや割り付けた名前なら読むだけで構いません)"
+            "ください (デバイスや割り付けた名前なら読むだけで構いません)" +
+            scope_hint(missing, written)
     end
+
+    # クラスの中にある同じ名前の定数を教える
+    #
+    # **`C` の中で定義した定数は `C::LIMIT` で読みます。** 名前が 1 つの
+    # 空間だったころは素の `LIMIT` で読めていたので、古いプログラムは
+    # 「代入が無い」の形でここに来ます。綴り間違いと区別が付くように、
+    # 候補があるときだけ添えます。
+    def scope_hint(missing, written)
+      hints = missing.filter_map do |name|
+        inside = written.grep(/::#{Regexp.escape(name)}\z/).uniq
+        "#{name} なら #{inside.join(' / ')}" unless inside.empty?
+      end
+      return "" if hints.empty?
+
+      "。**クラスの中で定義した定数は `クラス::定数` で読みます** " \
+        "(#{hints.join('、')})"
+    end
+
+    # `new` が引く initialize の名前 ID。定義されていなければ 0
+    #
+    # **名前の ID は出会った順なので定数になりません。** VM が実行時に
+    # 引けるよう、load のときに VM 状態へ 1 ワード書いておきます。
+    def init_method_id = method_ids.fetch("initialize", 0)
+
+    # irep の番号 => その irep が属するクラスの番号
+    #
+    # **ホストは木をたどれるので、実行時に探す必要がありません。** クラス本体は
+    # `OP_EXEC` が指す子 irep で、メソッドの本体はその子です。`OP_CLASS` が
+    # どのレジスタにどのクラスを置いたかを覚えておけば、`OP_EXEC` の相手が
+    # どのクラスの本体かが分かります。
+    #
+    # 子の通し番号は `first_child + 親から見た子の番号` で引けます (irep は
+    # 階層ごとに並べてあるため)。
+    def class_of_irep
+      @class_of_irep ||= begin
+        owner = { 0 => CLASS_MAIN }
+        irep_entries.each_with_index do |entry, index|
+          in_register = {}
+          Disassembler.new(entry[:irep]).disassemble.each do |inst|
+            a, b = inst[:operands]
+            case inst[:name]
+            when :OP_CLASS, :OP_GETCONST
+              name = entry[:irep].symbols[b.to_i]
+              in_register[a] = class_numbers[name] if name
+            when :OP_EXEC
+              # クラス本体。**その中の def はこのクラスのもの**
+              body = entry[:first_child] + b.to_i
+              owner[body] = in_register[a] if in_register[a]
+            when :OP_METHOD
+              # メソッドの本体は、それを定義している irep と同じクラス
+              child = entry[:first_child] + b.to_i
+              owner[child] = owner[index] if owner.key?(index)
+            end
+          end
+        end
+        owner
+      end
+    end
+
+    # クラス番号 => そのクラスのインスタンス変数の名前 => 何番目か
+    #
+    # **コンパイル時に決まります。** どの irep がどのクラスのメソッドかが
+    # 分かるので、`@n` が「そのクラスの何番目か」も分かります。実行時に
+    # 名前を照合する必要がありません。
+    def ivar_indexes
+      @ivar_indexes ||= begin
+        table = {}
+        irep_entries.each_with_index do |entry, index|
+          number = class_of_irep[index]
+          next if number.nil? || number == CLASS_MAIN
+
+          names = table[number] ||= {}
+          Disassembler.new(entry[:irep]).disassemble.each do |inst|
+            next unless IVAR_OPCODES.include?(inst[:name])
+
+            name = entry[:irep].symbols[inst[:operands][1].to_i]
+            names[name] ||= names.size if name
+          end
+        end
+        table
+      end
+    end
+
+    # `@n` がそのクラスの何番目か。クラスのメソッドでなければ nil
+    def ivar_index(sym, owner)
+      return nil if owner.nil? || owner == CLASS_MAIN
+      return nil unless sym.start_with?("@") && !sym.start_with?("@@")
+
+      ivar_indexes.dig(owner, sym)
+    end
+
+    # インスタンス変数を読み書きする命令
+    IVAR_OPCODES = %i[OP_GETIV OP_SETIV].freeze
 
     # 枠を取った汎用グローバル変数の数
     #
@@ -234,17 +516,24 @@ module FaRuby
       image[layout.frame_sp_addr] = 0
       image[layout.array_sp_addr] = 0
       image[layout.call_argc_addr] = 0
+      # **転送のときにも落とします。** 立ったままだと最初の命令で b を
+      # 2 バイト読み、以降の命令の切れ目が全部ずれます (実機で確認)
+      image[layout.ext2_addr] = 0
       # バイト列は変換しない。文字の切れ目を数えるためだけに種別を渡す
       image[layout.str_encoding_addr] = @encoding
       # FARUBY_STR_FILL を書かないプログラムのための既定値
       image[layout.str_fill_addr] = 0
+      # `new` が引く initialize の名前 ID。無ければ 0 で、呼ばずに終わる
+      image[layout.init_method_id_addr] = init_method_id
       image[layout.reg_base_addr] = layout.offset_of(layout.reg_file_base)
       image[layout.irep_table_addr_addr] = layout.irep_table_base
       image[layout.num_symbols_addr] = irep_entries.sum { |e| e[:irep].symbols.size }
 
       # メソッド表 (ユーザー定義メソッド ID => 本体の irep 番号)
       # 登録は OP_DEF が実行時に行うため、ここでは未定義で埋める
-      layout.max_methods.times { |id| image[layout.method_table_addr(id)] = METHOD_UNDEFINED }
+      layout.method_table_words.times do |i|
+        image[layout.method_table_base + i] = METHOD_UNDEFINED
+      end
       # 実行はトップレベルの irep から始まる
       current_irep_state(top).each { |addr, value| image[addr] = value }
 
@@ -313,6 +602,27 @@ module FaRuby
           next
         end
 
+        if m[:kind] == SYMBOL_KIND_IVAR
+          image[m[:table_addr]]     = m[:ivar_index]
+          image[m[:table_addr] + 1] = 0
+          image[m[:table_addr] + 2] = 0
+          next
+        end
+
+        if m[:kind] == SYMBOL_KIND_CLASS
+          image[m[:table_addr]]     = m[:class_number]
+          image[m[:table_addr] + 1] = 0
+          image[m[:table_addr] + 2] = 0
+          next
+        end
+
+        if m[:kind] == SYMBOL_KIND_BUILTIN_CLASS
+          image[m[:table_addr]]     = m[:builtin_class]
+          image[m[:table_addr] + 1] = 0
+          image[m[:table_addr] + 2] = 0
+          next
+        end
+
         if m[:kind] == SYMBOL_KIND_SETTING
           image[m[:table_addr]]     = m[:setting]
           image[m[:table_addr] + 1] = 0
@@ -376,10 +686,14 @@ module FaRuby
       @device_mappings ||= begin
         slots = {}
         method_ids = {}
-        irep_entries.flat_map do |entry|
+        irep_entries.each_with_index.flat_map do |entry, irep_index|
+          # **`@n` の行き先は irep の属するクラスで決まります。**
+          # クラスのメソッドならオブジェクトの中、トップレベルなら
+          # 今までどおり汎用グローバルのスロットです
+          owner = class_of_irep[irep_index]
           entry[:irep].symbols.each_with_index.map do |sym, idx|
             symbol_mapping(sym, entry[:symbol_base] + idx * DEVICE_TABLE_STRIDE,
-                           idx, slots, method_ids)
+                           idx, slots, method_ids, owner)
           end
         end
       end
@@ -467,7 +781,7 @@ module FaRuby
     # シンボル 1 つ分の割り当て
     #   slots      汎用グローバルの名前 => アドレス
     #   method_ids ユーザー定義メソッド名 => ID
-    def symbol_mapping(sym, table_addr, idx, slots, method_ids)
+    def symbol_mapping(sym, table_addr, idx, slots, method_ids, owner = CLASS_MAIN)
       parsed = parse_device_symbol(sym) || device_syntax.parse_family(sym)
       if sym == TICKS_SYMBOL
         # 経過時間。**普通のデバイス読みに落とします**
@@ -501,15 +815,23 @@ module FaRuby
           access_type: parsed[:access_type], bit: parsed[:bit],
           family: parsed[:family] || false }
       elsif sym.start_with?("@@")
-        # **クラス変数は未対応です。** `@` の枠に入れると `@c` と区別が付かず、
-        # 命令 (`OP_SETCV`) が無いままシンボルだけが枠を取ります。
+        # **クラス変数はクラスごとに 1 枠です。** `@@n` の場所は名前ではなく
+        # 「どのクラスの `@@n` か」で決まるので、クラス番号を付けた名前で枠を
+        # 取ります。`C` の `@@n` と `D` の `@@n` は別の変数です。
         #
-        # Ruby もトップレベルの `@@` を許していません (3.0 以降 RuntimeError)。
-        # 通すと faRuby でしか動かないプログラムが書けてしまいます。
-        # クラスを入れるときに、クラスの表と一緒に考えます (doc/instance_vars.md)
-        raise CodegenError,
-              "#{sym} はクラス変数です。faRuby には未対応です " \
-              "(#{sym.sub('@@', '@')} のように 1 つにしてください)"
+        # **継承が無いので遡る探索は要りません。** 命令も `OP_GETGV` /
+        # `OP_SETGV` の枝に落ちるだけで、VM に足すものはありません。
+        #
+        # **トップレベルの `@@n` は止めます。** Ruby は 3.0 以降エラーに
+        # しますが mruby は通すので、ここで弾かないと **faRuby でだけ動く
+        # プログラム**が書けてしまいます。
+        if owner == CLASS_MAIN
+          raise CodegenError,
+                "#{sym} をトップレベルでは使えません " \
+                "(Ruby もエラーにします)。クラスの中でなら使えます"
+        end
+
+        general_global_entry(sym, "#{owner}:#{sym}", table_addr, idx, slots)
       elsif sym.start_with?("@") || sym.start_with?("$")
         # **`$FARUBY_` で始まる名前は faRuby の予約です。** 表に無いものは
         # 書き間違いなので、ここで止めます。通してしまうと普通のグローバル
@@ -528,12 +850,15 @@ module FaRuby
         # クラスが無いので、トップレベルもメソッドの中もブロックの中も self は
         # `main` で、Ruby でもトップレベルの `@foo` は `main` のインスタンス
         # 変数です。名前ごとに 1 枠で正しく、近似ではありません。
-        slot_addr = (slots[sym] ||= layout.general_global_slot_addr(slots.size))
-        { symbol: sym, index: idx, table_addr: table_addr, general: true,
-          kind: SYMBOL_KIND_GLOBAL,
-          device_type: DEVICE_TYPE_EM, device_name: layout.device_name,
-          address: slot_addr.to_s, z_offset: slot_addr,
-          access_type: ACCESS_L, bit: false }
+        index = ivar_index(sym, owner)
+        if index
+          # クラスのインスタンス変数。**オブジェクトごとに別の場所**
+          next_entry = { symbol: sym, index: idx, table_addr: table_addr,
+                         general: false, kind: SYMBOL_KIND_IVAR, ivar_index: index }
+          return next_entry
+        end
+
+        general_global_entry(sym, sym, table_addr, idx, slots)
       elsif sym.start_with?(SETTING_PREFIX)
         # faRuby の設定定数。OP_SETCONST が VM 状態へ書く
         #
@@ -545,6 +870,28 @@ module FaRuby
                 "(#{SETTING_NAMES.keys.join(', ')})"
         { symbol: sym, index: idx, table_addr: table_addr, general: false,
           kind: SYMBOL_KIND_SETTING, setting: setting }
+      elsif BUILTIN_CLASSES.key?(sym)
+        # 組み込みクラス (`Array` / `Hash`)。**番号を置くだけです**
+        #
+        # 利用者のクラスと別のタグにするので、メソッド表の行も持ちません。
+        # `new` の中で作るものが違うだけです
+        { symbol: sym, index: idx, table_addr: table_addr, general: false,
+          kind: SYMBOL_KIND_BUILTIN_CLASS,
+          builtin_class: BUILTIN_CLASSES[sym] }
+      elsif class_numbers.key?(sym)
+        # クラス名。**実行時に作らないので番号を置くだけです**
+        #
+        # 名前だけではメソッド名とも定数とも区別が付かないため、
+        # **`OP_CLASS` のオペランドに出てきたか**で決めています。
+        { symbol: sym, index: idx, table_addr: table_addr, general: false,
+          kind: SYMBOL_KIND_CLASS, class_number: class_numbers[sym] }
+      elsif constant_names.include?(sym)
+        # 利用者の定数。**汎用グローバルと同じ値スロットです**
+        #
+        # `OP_GETCONST` / `OP_SETCONST` が種別で振り分けるので、置き場は
+        # `$foo` と同じで足ります。**枠も `$foo` や `@foo` と同じ 300 個**を
+        # 分け合います (`memory.max_globals`)。
+        general_global_entry(sym, sym, table_addr, idx, slots)
       else
         code, argc = BUILTIN_METHODS.fetch(sym, [METHOD_NONE, 0])
         # **すべての名前**に 1 から通し番号を振る。シンボル表は irep ごとに
@@ -562,6 +909,20 @@ module FaRuby
 
     private
 
+    # 汎用グローバルの枠を 1 つ取る
+    #
+    # **名前と枠の鍵を分けています。** `$foo` と定数は名前そのままですが、
+    # クラス変数は `0:@@n` のようにクラス番号を付けた鍵で取ります。
+    # シンボル表に載るのは `symbol` の方 (表示と突き合わせのため) です。
+    def general_global_entry(sym, key, table_addr, idx, slots)
+      slot_addr = (slots[key] ||= layout.general_global_slot_addr(slots.size))
+      { symbol: sym, index: idx, table_addr: table_addr, general: true,
+        kind: SYMBOL_KIND_GLOBAL,
+        device_type: DEVICE_TYPE_EM, device_name: layout.device_name,
+        address: slot_addr.to_s, z_offset: slot_addr,
+        access_type: ACCESS_L, bit: false }
+    end
+
     def check_limit(label, actual, limit)
       return if actual <= limit
 
@@ -578,6 +939,12 @@ module FaRuby
         index += 1
       end
 
+      # **恒等ブロックは最後に足します。** VM は `num_ireps - 1` で引くので、
+      # 位置が約束です (test_constants.rb が最後であることを確かめています)
+      if blockless_predicate?
+        entries << { irep: identity_block_irep, first_child: entries.size + 1 }
+      end
+
       bytecode = pool = symbols = 0
       entries.each_with_index do |entry, i|
         entry[:index]         = i
@@ -589,6 +956,34 @@ module FaRuby
         symbols  += entry[:irep].symbols.size
       end
       entries
+    end
+
+    # ブロック無しの述語 (`a.all?`) を呼んでいるか
+    #
+    # **ブロック付き (`OP_SENDB`) は数えません。** 恒等ブロックが要るのは
+    # ブロックを書かなかったときだけです。irep を 1 枠使うので、使って
+    # いないプログラムには出しません (`max_ireps` は 16)。
+    def blockless_predicate?(irep = @irep)
+      found = Disassembler.new(irep).disassemble.any? do |inst|
+        next false unless PLAIN_SEND_OPCODES.include?(inst[:name])
+
+        PREDICATE_NAMES.include?(irep.symbols[inst[:operands][1].to_i])
+      end
+      found || irep.children.any? { |child| blockless_predicate?(child) }
+    end
+
+    # 中身をそのまま返すブロック。`a.all?` を `a.all? { |x| x }` にする
+    #
+    # **`OP_RETURN R[1]` の 2 バイトだけです。** 反復は窓をずらした後の
+    # R[1] に要素を置くので、それを返せばブロックの値になります。判定は
+    # ブロック付きと同じ `predicate_decision` が受け持ちます。
+    def identity_block_irep
+      irep = Irep.new
+      irep.nlocals = IDENTITY_BLOCK_NREGS
+      irep.nregs   = IDENTITY_BLOCK_NREGS
+      irep.ilen    = 2
+      irep.instructions = [OP_RETURN_CODE, 1].pack("C*")
+      irep
     end
 
     # プールエントリの型タグを返す
@@ -637,6 +1032,8 @@ module FaRuby
       lines << "#{layout.device(layout.array_sp_addr)} = 0          ' ARRAY_SP = プールの先頭"
       lines << "#{layout.device(layout.str_encoding_addr)} = #{@encoding}          ' STR_ENCODING"
       lines << "#{layout.device(layout.str_fill_addr)} = 0          ' STR_FILL"
+      lines << "#{layout.device(layout.init_method_id_addr)} = #{init_method_id}" \
+               "          ' initialize の名前 ID"
       lines << "#{layout.device(layout.reg_base_addr)} = #{layout.offset_of(layout.reg_file_base)}" \
                "          ' REG_BASE"
       lines << ""
@@ -745,6 +1142,21 @@ module FaRuby
           next
         end
 
+        if m[:kind] == SYMBOL_KIND_CLASS
+          lines.concat(class_table_lines(m))
+          next
+        end
+
+        if m[:kind] == SYMBOL_KIND_BUILTIN_CLASS
+          lines.concat(builtin_class_table_lines(m))
+          next
+        end
+
+        if m[:kind] == SYMBOL_KIND_IVAR
+          lines.concat(ivar_table_lines(m))
+          next
+        end
+
         kind = ACCESS_NAMES[m[:access_type] || ACCESS_BIT]
         if m[:general]
           lines << "#{layout.fixed_device(table_addr)} = #{DEVICE_TYPE_EM}    ' #{m[:symbol]} type=EM (auto)"
@@ -763,6 +1175,43 @@ module FaRuby
       lines
     end
 
+    # インスタンス変数のエントリ。1 ワード目が「何番目か」
+    def ivar_table_lines(mapping)
+      addr = mapping[:table_addr]
+      [
+        "#{layout.fixed_device(addr)} = #{mapping[:ivar_index]}    ' #{mapping[:symbol]} 何番目か",
+        "#{layout.fixed_device(addr + 1)} = 0",
+        "#{layout.fixed_device(addr + 2)} = 0",
+        "#{layout.fixed_device(addr + DEVICE_TABLE_KIND_OFFSET)} = #{SYMBOL_KIND_IVAR}    " \
+        "' #{mapping[:symbol]} インスタンス変数",
+      ]
+    end
+
+    # クラス名のエントリ。1 ワード目がクラス番号 (メソッド表の行)
+    def class_table_lines(mapping)
+      addr = mapping[:table_addr]
+      [
+        "#{layout.fixed_device(addr)} = #{mapping[:class_number]}    ' #{mapping[:symbol]} クラス番号",
+        "#{layout.fixed_device(addr + 1)} = 0",
+        "#{layout.fixed_device(addr + 2)} = 0",
+        "#{layout.fixed_device(addr + DEVICE_TABLE_KIND_OFFSET)} = #{SYMBOL_KIND_CLASS}    " \
+        "' #{mapping[:symbol]} クラス名",
+      ]
+    end
+
+    # 組み込みクラスのエントリ。1 ワード目が BUILTIN_CLASS_*
+    def builtin_class_table_lines(mapping)
+      addr = mapping[:table_addr]
+      [
+        "#{layout.fixed_device(addr)} = #{mapping[:builtin_class]}    " \
+        "' #{mapping[:symbol]} 組み込みクラス番号",
+        "#{layout.fixed_device(addr + 1)} = 0",
+        "#{layout.fixed_device(addr + 2)} = 0",
+        "#{layout.fixed_device(addr + DEVICE_TABLE_KIND_OFFSET)} = " \
+        "#{SYMBOL_KIND_BUILTIN_CLASS}    ' #{mapping[:symbol]} 組み込みクラス",
+      ]
+    end
+
     # メソッド名のエントリ。VM は名前ではなく番号で振り分ける
     def method_table_lines(mapping)
       addr = mapping[:table_addr]
@@ -777,8 +1226,8 @@ module FaRuby
 
     # メソッド表を未定義で埋める。登録は OP_DEF が実行時に行う
     def generate_method_table_clear
-      ["' --- Clear Method Table (#{layout.max_methods} entries) ---",
-       "FOR Z1 = #{layout.method_table_base} TO #{layout.method_table_base + layout.max_methods - 1}",
+      ["' --- Clear Method Table (#{layout.max_classes} classes x #{layout.max_methods}) ---",
+       "FOR Z1 = #{layout.method_table_base} TO #{layout.method_table_base + layout.method_table_words - 1}",
        "    #{layout.device_name}0:Z1 = #{METHOD_UNDEFINED}",
        "NEXT"]
     end

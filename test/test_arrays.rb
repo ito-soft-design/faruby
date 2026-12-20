@@ -134,8 +134,19 @@ class TestArrays < Minitest::Test
     assert_equal layout.max_arrays, array_sp
   end
 
+  # **同じレジスタに作り続けるぶんは回収されます。** 前のものはどこからも
+  # 届かなくなるので、使い切ったところで配り直します (doc/gc.md)
+  def test_arrays_in_one_register_are_collected
+    bytes = ([ARRAY, 1, 0] * (layout.max_arrays * 2)) + [STOP]
+    run_bytecode(bytes)
+
+    assert_equal VM_FINISHED, status
+  end
+
+  # **別々のレジスタに残っているものは回収できません。** 全部が届くところに
+  # 居るので、今までどおり止まります
   def test_running_out_of_slots_stops_the_vm
-    bytes = ([ARRAY, 1, 0] * (layout.max_arrays + 1)) + [STOP]
+    bytes = (1..(layout.max_arrays + 1)).flat_map { |r| [ARRAY, r, 0] } + [STOP]
     run_bytecode(bytes)
 
     assert_equal VM_ERROR, status
@@ -415,13 +426,26 @@ class TestArrays < Minitest::Test
   end
 
   # 生成コードは「反復中か」を範囲で見る。等値のままだと each が素通りする
+  #
+  # **等値そのものは禁じられません。** ブロックに何を渡すかを選ぶ側は
+  # `= FRAME_KIND_ITERATE` (times / upto) を見ます。見張るのは
+  # 「反復中か」を決める 2 か所で、どちらも範囲でなければいけません。
   def test_generated_code_treats_each_as_an_iteration
     source = FaRuby::KvsGenerator.new.source
     kind = "#{layout.device_name}#{Layout::FRAME_KIND}"
 
-    refute_includes source, "#{kind}:Z3 = #{Layout::FRAME_KIND_ITERATE} THEN",
-                    "反復の判定が等値のままになっている"
-    assert_includes source, "#{kind}:Z3 >= #{Layout::FRAME_KIND_ITERATE} THEN"
+    assert_includes source, "#{kind}:Z3 >= #{Layout::FRAME_KIND_ITERATE} THEN",
+                    "OP_RETURN の反復の判定が範囲でない"
+    assert_includes source, "#{kind}:Z3 < #{Layout::FRAME_KIND_ITERATE} THEN",
+                    "OP_BREAK の反復の判定が範囲でない"
+  end
+
+  # 述語の判定も範囲。間に別の種別を挟むと静かに外れる
+  def test_generated_code_treats_the_predicates_as_a_range
+    source = FaRuby::KvsGenerator.new.source
+    kind = "#{layout.device_name}#{Layout::FRAME_KIND}"
+
+    assert_includes source, "#{kind}:Z3 >= #{Layout::FRAME_KIND_ANY} THEN"
   end
 
   # === 生成コード ===
@@ -535,13 +559,31 @@ class TestArrays < Minitest::Test
     assert_equal HEAP_ERROR, error
   end
 
-  # ハッシュ 1 つが 2 スロット。奇数個目でも 2 つ空いていないと作れない
+  # ハッシュ 1 つが 2 スロット。1 つしか空いていないと作れない
+  #
+  # **埋めるのは別々のレジスタです。** 同じレジスタに作り続けると回収されて
+  # しまい、尽きた状態になりません。**2 本目は回収も通ります** — 1 本目を
+  # 守っている (GC_PINNED) ので、回収しても空きは見つかりません (doc/gc.md)
   def test_a_hash_needs_two_free_slots
-    fill = [ARRAY, 5, 0] * (layout.max_arrays - 1)
-    run_bytecode(fill + [HASH, 1, 0, STOP])
+    fill = (5..(layout.max_arrays + 3)).flat_map { |r| [ARRAY, r, 0] }
+    run_bytecode(fill + [HASH, 1, 0, STOP], nregs: layout.max_arrays + 8)
 
     assert_equal VM_ERROR, status
     assert_equal HEAP_ERROR, error
+  end
+
+  # **鍵と値の配列は離れていてよい。** 回収が返すスロットは連続しないので、
+  # 「ARRAY_SP と ARRAY_SP + 1」を前提にすると値の配列を読み違えます
+  def test_a_hash_works_when_its_two_slots_are_not_adjacent
+    # 全スロットを生きた配列で埋める (レジスタ 5 + k がスロット k になる)
+    fill = (5..(layout.max_arrays + 4)).flat_map { |r| [ARRAY, r, 0] }
+    # スロット 3 と 10 だけ捨てる。空きが離れた状態になる
+    drop = load(8, 0) + load(15, 0)
+    run_bytecode(fill + drop + build_hash([[10, 11], [20, 21]]) +
+                 load(2, 20) + [GETIDX, 1, STOP], nregs: layout.max_arrays + 8)
+
+    assert_equal VM_FINISHED, status
+    assert_equal 21, value_of(1), "値の配列を読み違えている (隣だと決め打ちしている?)"
   end
 
   # 鍵は型と値の両方で照合する。Ruby の Hash も eql? で引く
@@ -639,9 +681,12 @@ class TestArrays < Minitest::Test
   end
 
   # 返さないスロットを 1 つ取るため、プールが尽きていると作れない
+  #
+  # **埋めるのは別々のレジスタです。** 同じレジスタに作り続けると回収されて
+  # しまい、尽きた状態になりません
   def test_keys_with_a_full_pool_stops_the_vm
     argc = put_method("keys")
-    fill = [ARRAY, 5, 0] * (layout.max_arrays - 2)
+    fill = (5..(layout.max_arrays + 2)).flat_map { |r| [ARRAY, r, 0] }
     run_bytecode(build_hash([[10, 11]]) + fill + [SEND, 1, 0x00, argc, STOP])
 
     assert_equal VM_ERROR, status

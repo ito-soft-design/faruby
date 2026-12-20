@@ -9,6 +9,7 @@ require_relative "disasm"
 require_relative "vm_constants"
 require_relative "memory_layout"
 require_relative "plc_codegen"
+require_relative "source_set"
 require_relative "../simulator/kv_vm_simulator"
 
 module FaRuby
@@ -80,9 +81,12 @@ module FaRuby
 
     def compile
       mrb_path = @source_path.sub(/\.rb$/, ".mrb")
+      # 分けたファイルも一緒に渡す (`# library:` 行)
+      sources = SourceSet.for_program(@source_path)
 
       puts "Compiling with: #{@mrbc_path}"
-      result = system(@mrbc_path, "-o", mrb_path, @source_path)
+      puts "Libraries: #{sources[0..-2].join(', ')}" if sources.size > 1
+      result = system(@mrbc_path, "-o", mrb_path, *sources)
 
       unless result
         puts "ERROR: mrbc compilation failed"

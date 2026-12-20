@@ -27,15 +27,15 @@ require_relative "mrb_parser"
 require_relative "plc_codegen"
 require_relative "device_syntax"
 require_relative "device_map"
+require_relative "source_set"
 require_relative "dialect"
 require_relative "vm_constants"
 require_relative "console/plc_connection"
 require_relative "console/memory_transfer"
 
 module FaRuby
-  # PLC に届かない場合に発生
-  class UnreachableError < StandardError; end
-
+  # 届かないときのエラー (UnreachableError) は config.rb にあります。
+  # bench も同じものを投げるためです
   class HardwareCheck
     include VmConstants
 
@@ -84,10 +84,15 @@ module FaRuby
       @dir = dir
     end
 
-    # **割り付け表はプログラムではありません。** ホスト側で読むだけのものを
-    # PLC に送ろうとしないよう、名前で外します
+    # **割り付け表と分けたファイルはプログラムではありません。** ホスト側で
+    # 読むだけのもの (`.devices.rb`) と、メインから `# library:` 行で呼ばれる
+    # もの (`.lib.rb`) を、名前で一覧から外します。**単体では期待値を
+    # 持たないので、走らせても確かめようがありません**
+    NOT_PROGRAMS = [".devices.rb", ".lib.rb"].freeze
+
     def programs(only = nil)
-      paths = Dir[File.join(@dir, "*.rb")].reject { |p| p.end_with?(".devices.rb") }.sort
+      paths = Dir[File.join(@dir, "*.rb")]
+              .reject { |p| NOT_PROGRAMS.any? { |suffix| p.end_with?(suffix) } }.sort
       only ? paths.select { |path| File.basename(path).include?(only) } : paths
     end
 
@@ -130,6 +135,12 @@ module FaRuby
       irep = compile(path)
       return Result.new(name, :error, "mrbc 失敗", 0, []) unless irep
 
+      # **設定で外した機能を使うプログラムは飛ばします** (tools/features.rb)。
+      # 容量が足りない機種 (MELSEC Q) は文字列・配列・ハッシュを載せて
+      # いません。エラーではないので、飛ばした理由を出します
+      missing = codegen_for(irep, syntax).unsupported_features
+      return Result.new(name, :skipped, "#{missing.join(' / ')} は無効", 0, []) unless missing.empty?
+
       state = execute(irep, syntax)
       unless state[:status] == VM_FINISHED
         return Result.new(name, :error,
@@ -148,9 +159,13 @@ module FaRuby
       DeviceSyntax.for_dialect(@dialect, mapping: map.mapping)
     end
 
+    # **分けたファイルも一緒に渡します** (`# library:` 行)。無いファイルは
+    # SourceSet が先に止めます — mrbc は黙って飛ばして 0 で返るので、ここの
+    # `ok` では捕まりません
     def compile(path)
       mrb = path.sub(/\.rb\z/, ".mrb")
-      ok = system(@config.mrbc_path, "-o", mrb, path, out: File::NULL, err: File::NULL)
+      sources = SourceSet.for_program(path)
+      ok = system(@config.mrbc_path, "-o", mrb, *sources, out: File::NULL, err: File::NULL)
       return nil unless ok
 
       irep = MrbParser.new(File.binread(mrb)).parse.irep
@@ -158,11 +173,18 @@ module FaRuby
       irep
     end
 
+    # この機種向けのコードジェネレータ
+    #
+    # **機種の設定をそのまま渡します。** メモリ配置も機能も機種のものです
+    def codegen_for(irep, syntax = @syntax)
+      PlcCodegen.new(irep, steps_per_cycle: @config.steps_per_cycle, layout: @layout,
+                     device_syntax: syntax, features: @config.features)
+    end
+
     # 転送して走らせ、終わるまで待つ
     def execute(irep, syntax = @syntax)
       @transfer.write_status(VM_STOPPED)
-      codegen = PlcCodegen.new(irep, steps_per_cycle: @config.steps_per_cycle, layout: @layout,
-                               device_syntax: syntax)
+      codegen = codegen_for(irep, syntax)
       @transfer.write_image(codegen.memory_image)
       @transfer.write_fixed_image(codegen.fixed_image)
       @transfer.write_status(VM_RUNNING)

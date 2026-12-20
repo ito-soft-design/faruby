@@ -66,6 +66,19 @@ class TestConsoleSourcePath < Minitest::Test
     end
   end
 
+  # **分けたファイルは見つけたメインの隣から引きます。** `compile blink.rb`
+  # のように名前だけで打っても、`# library:` 行は programs/ の中で解決します
+  def test_分けたファイルは見つけたメインの隣から引く
+    in_workdir do |dir|
+      File.write(File.join(dir, "programs", "tank.lib.rb"), "class Tank\nend\n")
+      File.write(File.join(dir, "programs", "blink.rb"),
+                 "# library: tank.lib.rb\n$DM100 = 1\n")
+
+      sources = FaRuby::SourceSet.for_program(find("blink.rb"))
+      assert_equal %w[tank.lib.rb blink.rb], sources.map { |p| File.basename(p) }
+    end
+  end
+
   # 作業フォルダがリポジトリそのものなら、同じ場所を 2 度探さない
   def test_同じ場所を重ねて探さない
     Dir.chdir(FaRuby::Config::PROJECT_ROOT) do

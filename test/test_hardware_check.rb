@@ -112,9 +112,34 @@ class TestHardwareCheck < Minitest::Test
                     "test_40_device_map.devices.rb"
   end
 
+  # === 分けたファイル ===
+
+  # **`# library:` 行で呼ばれる側は単体では期待値を持ちません。**
+  # 一覧に出すと「期待値なし」で飛ばされ続け、走らせた本数も狂います
+  def test_a_library_is_not_a_program
+    names = hardware_programs.map { |p| File.basename(p) }
+    assert_includes names, "test_50_split_sources.rb"
+    refute_includes names, "test_50_split_sources.lib.rb"
+  end
+
+  # 分けたファイルは、メインから実際に引けること
+  def test_every_library_line_points_at_a_file
+    bad = hardware_programs.filter_map do |path|
+      FaRuby::SourceSet.for_program(path)
+      nil
+    rescue FaRuby::CodegenError => e
+      "#{File.basename(path)}: #{e.message}"
+    end
+
+    assert_empty bad
+  end
+
   private
 
+  # **一覧の作り方は 1 箇所です** (`Check::NOT_PROGRAMS`)。写すと片方だけ
+  # 直して気づかない形になります
   def hardware_programs
-    Dir[File.join(Check::PROGRAM_DIR, "*.rb")].reject { |p| p.end_with?(".devices.rb") }
+    Dir[File.join(Check::PROGRAM_DIR, "*.rb")]
+      .reject { |p| Check::NOT_PROGRAMS.any? { |suffix| p.end_with?(suffix) } }
   end
 end

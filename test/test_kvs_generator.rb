@@ -41,6 +41,74 @@ class TestKvsGenerator < Minitest::Test
     text.lines.map(&:rstrip).reject { |l| l.strip.empty? || l.strip.start_with?("'") }
   end
 
+  # シンボル種別を読んでから比べるまでに Z1 を書き替えていないこと
+  #
+  # **実機で ERROR=3 になりました。** `OP_GETCONST` に定数の枝を足したとき、
+  # 種別を Z1 に読んだ直後に `reg_slot` がレジスタのアドレスを **同じ Z1**
+  # へ置き、比較が種別ではなくアドレスを見ていました。クラス参照
+  # (`Counter.new`) が全部落ちます。
+  #
+  # **シミュレータでは出ません。** Z を持たないので、どの Z に何が載って
+  # いるかという話が丸ごと存在しません。生成コードを読むまで分からない形
+  # なので、ここで読みます。アドレスが要るときは `global_reg_slot`
+  # (Z2 を使う) を呼びます。
+  # 隣り合う行で同じ Z を 2 回載せていないこと
+  #
+  # **実機が捕まえた不具合をここで捕まえます。** `slot_ref` の既定は
+  # `[:reg, :a]` 以外すべて Z2 なので、**鍵を分けても Z は分かれません。**
+  # `any?` でブロックの戻り値と答えの置き場を続けて載せたところ、後の方だけが
+  # 残り、レシーバの型タグを見ていました (配列はいつも真なので `any?` が常に
+  # 真)。シミュレータと三菱は添字で指すので出ません。
+  #
+  # **見るのは隣り合う 2 行だけです。** 枝をまたぐと「どちらか一方しか通らない」
+  # 形 (IF と ELSE で同じ Z に別の値を入れる) が大量に引っかかります。
+  # 自分を読んで書き直す形 (`Z7 = Z7 / 2`) も正しいので除きます。
+  def test_隣り合う行で同じ_z_を載せ直していない
+    lines = @source.lines.map(&:rstrip)
+    dead = []
+    lines.each_with_index do |line, i|
+      m = line.match(/\A\s*Z(\d) = (.*)\z/)
+      next unless m
+
+      z = m[1]
+      # 次の中身のある行 (コメントと空行は飛ばす)
+      j = ((i + 1)...lines.size).find { |k| !lines[k].strip.empty? && !lines[k].match?(/\A\s*'/) }
+      next unless j
+
+      nxt = lines[j].match(/\A\s*Z#{z} = (.*)\z/)
+      next unless nxt
+      # 自分を読んで書き直すのは正しい
+      next if nxt[1].match?(/\bZ#{z}\b/)
+
+      dead << "#{i + 1} 行目で載せた Z#{z} を #{j + 1} 行目が読まずに潰しています:\n" \
+              "  #{line.strip}\n  #{lines[j].strip}"
+    end
+
+    assert_empty dead, dead.join("\n")
+  end
+
+  def test_種別を読んでから比べるまでに_z1_を壊さない
+    lines = @source.lines.map(&:rstrip)
+    broken = []
+
+    lines.each_with_index do |line, i|
+      next unless line.match?(/Z1 = .*' シンボル種別/)
+
+      # 次に Z1 を見る比較が来るまでの間に Z1 への代入が無いこと
+      ((i + 1)...lines.size).each do |j|
+        break if lines[j].match?(/\bZ1\b/) && lines[j].match?(/IF|ELSE IF/)
+
+        if lines[j].match?(/^\s*Z1 = /)
+          broken << "#{i + 1} 行目で読んだ種別を #{j + 1} 行目が潰しています: " \
+                    "#{lines[j].strip}"
+          break
+        end
+      end
+    end
+
+    assert_empty broken
+  end
+
   # === コミット済みファイルとの一致 ===
 
   # 生成物は手で編集しない。編集された場合はここで検出する。
@@ -222,6 +290,120 @@ class TestKvsGenerator < Minitest::Test
     assert_includes fetch, "IF #{emitter.opcode} = #{getiv.code} THEN"
     # 落ちる先は OP_GETGV。汎用グローバルと同じ枝を通る
     assert_equal 0x15, getiv.enters
+  end
+
+  # === 配列プールの確保 ===
+  #
+  # **確保は alloc_* ヘルパーだけが書きます。** 以前は 9 箇所が同じ 3 行を
+  # 持っていて、回収 (GC) を入れるなら 9 箇所に同じものを展開することに
+  # なっていました (doc/gc.md)。散らばり直すと気づけないので、生成器の
+  # ソースを見て 1 箇所に留まっていることを確かめます。
+
+  GENERATOR_SOURCE = File.read(File.expand_path("../tools/kvs_generator.rb", __dir__),
+                               encoding: "utf-8")
+
+  # 4 つの内訳 — 増えたら確保かGCの外に検査が漏れた疑い
+  #
+  #   alloc_check   順に渡すぶんが尽きたか / 空き表が尽きたか /
+  #                 走査しても無かったか
+  #   gc_take_free  まだ見つかっていないか
+  def test_プールの上限検査は_alloc_と_gc_のヘルパーだけが書く
+    checks = GENERATOR_SOURCE.lines.grep(/>= \#\{layout\.max_arrays\}/)
+
+    assert_equal 4, checks.size,
+                 "上限の検査がヘルパーの外にあります。確保を増やすときは " \
+                 "alloc_check を通してください (doc/gc.md):\n#{checks.join}"
+  end
+
+  # **走査は確保のたびではありません。** 前の走査が残した空き表から配り、
+  # 配り切ったときに初めてもう一度走査します。ここが逆に戻ると、`ARRAY_SP`
+  # が上限に張り付いた後の確保が**毎回全走査**になります (実機で 1 スキャンが
+  # 5-10 倍。doc/gc.md)。
+  def test_確保は空き表を先に見る
+    body = GENERATOR_SOURCE[/\n    def alloc_check.*?\n    end\n/m]
+
+    refute_nil body, "alloc_check が見つかりません"
+    assert_operator body.index("gc_take_free"), :<, body.index("collect_pool"),
+                    "走査が空き表より先に来ています (確保ごとに全走査)"
+    assert_equal 2, body.scan("gc_take_free").size,
+                 "空き表から配るのは 2 回 (そのまま / 走査してもう一度)"
+    assert_equal 1, body.scan("collect_pool").size, "走査は 1 回だけ"
+  end
+
+  # **しおりを書くのは 3 箇所だけです。**
+  #
+  #   vm_init       空き表は空 (走査するまで配らない)
+  #   collect_pool  走査のあと先頭へ戻す
+  #   gc_take_free  配ったら次へ進める
+  #
+  # **配った枠に印は立てていません。** しおりが戻らないことが「二度配らない」
+  # の中身なので、ここが増えると生きている枠をもう一度配る道ができます。
+  def test_しおりを書くのは初期化と走査と配りだけ
+    writes = GENERATOR_SOURCE.lines.grep(/line "\#\{gc_cursor\} = /)
+
+    assert_equal 3, writes.size,
+                 "しおりを書く行が増えています (doc/gc.md):\n#{writes.join}"
+  end
+
+  # **電源投入とリセットのしおりは「空き表は空」です。** 走査する前に配ると、
+  # 消えていない印を空き表と読んで**生きている枠を配ります。**
+  def test_初期化のしおりは空き表が空
+    body = GENERATOR_SOURCE[/\n    def reset_to_top_irep.*?\n    end\n/m]
+
+    refute_nil body, "reset_to_top_irep が見つかりません"
+    assert_match(/\#\{gc_cursor\} = \#\{layout\.max_arrays\}/, body,
+                 "しおりの初期化が「空き表は空」になっていません")
+  end
+
+  # **ARRAY_SP を書くのは 2 箇所だけです。**
+  #
+  #   alloc_bump  順に渡したぶんだけ 1 つ進める
+  #   vm_init     読み込み時に 0 へ戻す
+  #
+  # ハッシュも 2 回確保に直したので、`alloc_bump` を 2 回呼ぶだけになりました。
+  # ここが増えると「誰がプールを進めたか」が追えなくなります。
+  def test_ARRAY_SP_を進めるのは確保と初期化だけ
+    writes = GENERATOR_SOURCE.lines.grep(/line "\#\{array_sp\} = /)
+
+    assert_equal 2, writes.size,
+                 "ARRAY_SP を書く行が増えています。確保は alloc_commit を " \
+                 "通してください (doc/gc.md):\n#{writes.join}"
+  end
+
+  # === エンジニアリングツールの文字集合 ===
+  #
+  # **生成物は windows-31j に収まる文字だけで書きます。** KV Studio の
+  # ニーモニック書き出しがこの文字集合なので、入らない文字は `?` になって
+  # 戻ります。すると `rake transfer` が毎回「違い」と言い、**取り込み漏れを
+  # 見つける役に立たなくなります。**
+  #
+  # 実際に em ダッシュ (U+2014) でそうなりました。Shift_JIS にあるのは
+  # U+2015 のほうで、見た目が似ているだけに気づきにくいところです。
+  # 直すのは簡単ですが、**気づけるかどうかが問題**なのでテストにします。
+  #
+  # **キーエンスだけです。** 三菱はニーモニックの照合が無く、GX Works の
+  # ラベル CSV は中国語・韓国語の見出しを持つ UTF-16 なので、同じ縛りを
+  # かけると見出しそのものが引っかかります。
+  def test_生成物は_windows31j_に収まる
+    %w[KV-5000 KV-X500].each do |model|
+      generator = FaRuby::KvsGenerator.new(dialect: FaRuby::Dialect.for(model))
+      generator.generate.each do |name, content|
+        content.each_line.with_index(1) do |line, number|
+          line.encode("windows-31j")
+        rescue Encoding::UndefinedConversionError => e
+          flunk "#{model} #{name}:#{number} に windows-31j へ入らない文字が " \
+                "あります (#{e.error_char.inspect}):\n  #{line}"
+        end
+      end
+    end
+  end
+
+  # 生成されるコードの側。**9 箇所ぶん出ていることは変わりません**
+  def test_上限検査は確保のたびに展開される
+    checks = @source.scan(/#{Regexp.escape("#{emitter.state(layout.array_sp_addr)} >= #{layout.max_arrays}")}/)
+
+    assert_operator checks.size, :>=, 8,
+                    "確保の場所で上限を見ていない。ヘルパーに寄せても展開は要る"
   end
 
   # loop は上限が無い。**break でしか終わらない**
@@ -526,13 +708,24 @@ class TestKvsGenerator < Minitest::Test
   # === オペランドフェッチが命令形式から生成されている ===
 
   # OP_MOVE (BB) は 1 バイトオペランドを 2 つ読む
+  #
+  # **b だけ 3 回目の読みを条件付きで持ちます。** mruby は b が 255 を超えると
+  # `OP_EXT2` を前に置くので、旗が立っていたら 2 バイト目も読んで合成します
+  # (立っていなければ 2 回で終わります)。
   def test_bb_format_fetches_two_bytes
     body = opcode_body(0x01)
-    assert_equal 2, count_pc_increments(body)
+    assert_equal 3, count_pc_increments(body)
     # バイトコードは固定領域 (FM) から読む
     fixed = emitter.fixed_indexed_base
     assert_includes body, "#{operand(:a)} = #{fixed}:Z1"
     assert_includes body, "#{operand(:b)} = #{fixed}:Z1"
+    assert_includes body, "#{emitter.ext2} <> 0", "OP_EXT2 の旗を見る"
+    assert_includes body, "#{operand(:b)} = Z3 * 256 + Z4", "2 バイト目と合成する"
+  end
+
+  # **旗は読み終わったら落とす。** 次の命令へ持ち越さない
+  def test_the_ext2_flag_is_cleared_after_the_fetch
+    assert_includes opcode_body(0x01), "#{emitter.ext2} = 0"
   end
 
   # OP_LOADI32 (BSS) は 1 バイト + 16ビット × 2 を読む
@@ -678,6 +871,36 @@ class TestKvsGenerator < Minitest::Test
 
     assert_operator largest.last.bytesize, :<, SCRIPT_LIMIT * 95 / 100,
                     "#{largest.first} が上限の 95% を超えた。DISPATCH_GROUPS を増やすころ合い"
+  end
+
+  # 述語 3 つを 1 つの枝で受けていること
+  #
+  # **番号ごとに枝を開くと同じ 180 行が 3 つ並びます。** 中身は Z5 を見て
+  # 答えを分ける同じコードなので、分ける意味がありません (まとめる前の
+  # vm_09_group5 は 4302 行、まとめた後は 3910 行)。
+  def test_述語は_1_つの枝で受ける
+    source = FaRuby::KvsGenerator.new.generate.values.join
+
+    assert_equal 1, source.scan(/ELSE IF Z5 >= #{FaRuby::VmConstants::METHOD_ANY_P} THEN/).size,
+                 "述語の枝は 1 つだけ"
+    FaRuby::VmConstants::PREDICATE_METHODS.each do |code|
+      refute_match(/ELSE IF Z5 = #{code} THEN/, source,
+                   "述語 #{code} が自分の枝を持っている (まとめ忘れ)")
+    end
+  end
+
+  # `Z5 >= 29` が成り立つ前提。**述語は番号の末尾に 3 つ並んでいる**
+  #
+  # KV スクリプトに AND が無いため範囲は書けず、下限だけで受けています。
+  # 番号を増やして末尾でなくなると、その番号が述語として扱われます。
+  # 生成器も同じ前提を見て止まりますが、気付くのはここの方が早い。
+  def test_述語の番号は末尾に_3_つ並んでいる
+    codes = FaRuby::VmConstants::PREDICATE_METHODS
+
+    assert_equal 3, codes.size
+    assert_equal codes.min..codes.max, Range.new(*codes.minmax), "連続していること"
+    assert_equal codes.max, FaRuby::VmConstants::METHOD_NAMES.keys.max,
+                 "述語より大きいメソッド番号を作ってはいけない"
   end
 
   private

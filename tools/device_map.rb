@@ -148,6 +148,25 @@ module FaRuby
         @mapping[name] = words.nil? ? target.to_s : [target.to_s, words]
       end
 
+      # オブジェクトに渡せるデバイスを割り付ける
+      #
+      # **`map` は「中身」、`ref` は「デバイスそのもの」です。** `map` の名前を
+      # 読むと ON/OFF や数値が返りますが、`ref` の名前は渡せる値 (ハンドル) に
+      # なり、`@` に持たせられます。**インスタンス変数はオブジェクトごとに
+      # 別**なので、同じクラスから作った 2 台が別のデバイスを叩きます。
+      #
+      #     ref "cyl1_mov_out", "Y2"      # 1 台目
+      #     ref "cyl2_mov_out", "Y7"      # 2 台目。連番でなくてよい
+      #
+      #     @cyl1 = Cylinder.new($cyl1_mov_out)
+      #     # クラスの中では @out[0] = true  (添字は参照を外す記号)
+      #
+      # 中身は `map` に幅 1 を渡したものと同じです。**連続した範囲は `map` の
+      # 方で書きます** (`map "regs", "D100", 8`)。
+      def ref(name, target)
+        map(name, target, 1)
+      end
+
       # 表を通らずに実デバイスを直に書いた名前を知らせる
       #
       # 全部を抽象化したい設備で `$R0` の直書きを見つけるためのものです。

@@ -23,6 +23,7 @@ module FaRuby
       instructions = []
       @pos = 0
       bytes = @bytes.bytes
+      wide_b = false
 
       while @pos < bytes.size
         offset = @pos
@@ -36,7 +37,10 @@ module FaRuby
         end
 
         name, fmt = op_info
-        operands = read_operands(bytes, fmt)
+        operands = read_operands(bytes, fmt, wide_b: wide_b)
+        # **`OP_EXT2` の次の命令は b が 2 バイトです** (mruby は b が 255 を
+        # 超えるとこれを前に置きます)。1 バイトで読むと以降が全部ずれます
+        wide_b = name == :OP_EXT2
         instructions << { offset: offset, opcode: opcode, name: name, format: fmt, operands: operands }
       end
 
@@ -55,7 +59,8 @@ module FaRuby
 
     private
 
-    def read_operands(bytes, fmt)
+    # `wide_b` は直前が `OP_EXT2` だったか。b だけ 2 バイトで読む
+    def read_operands(bytes, fmt, wide_b: false)
       case fmt
       when :Z
         []
@@ -63,10 +68,15 @@ module FaRuby
         a = bytes[@pos]; @pos += 1
         [a]
       when :BB
-        a = bytes[@pos]; b = bytes[@pos + 1]; @pos += 2
+        a = bytes[@pos]
+        b, used = read_b(bytes, @pos + 1, wide_b)
+        @pos += 1 + used
         [a, b]
       when :BBB
-        a = bytes[@pos]; b = bytes[@pos + 1]; c = bytes[@pos + 2]; @pos += 3
+        a = bytes[@pos]
+        b, used = read_b(bytes, @pos + 1, wide_b)
+        c = bytes[@pos + 1 + used]
+        @pos += 2 + used
         [a, b, c]
       when :BS
         a = bytes[@pos]
@@ -90,6 +100,13 @@ module FaRuby
       else
         []
       end
+    end
+
+    # b を読む。返すのは [値, 使ったバイト数]
+    def read_b(bytes, pos, wide)
+      return [(bytes[pos] << 8) | bytes[pos + 1], 2] if wide
+
+      [bytes[pos], 1]
     end
 
     def format_operands(inst)

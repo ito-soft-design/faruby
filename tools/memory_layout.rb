@@ -17,9 +17,9 @@
 #   +0                    VM状態 (VM_STATE_WORDS)
 #                         レジスタスタック      max_regs    × 4
 #                         呼び出しスタック      max_frames  × 10
-#                         メソッド表            max_methods × 1
+#                         メソッド表            max_classes × max_methods
 #                         汎用グローバル変数    max_globals × 4
-#                         配列プール            max_arrays  × (2 + max_array_len × 4)
+#                         配列プール            max_arrays  × (4 + max_array_len × 4)
 #
 # 固定ブロックの配置:
 #
@@ -69,7 +69,7 @@ module FaRuby
     # 「ブロック先頭からのワード数 / SLOT_WORDS」で求めるため、4 の倍数から
     # ずれると指す先が手前のスロットに落ちます。KV はアドレスで直に指すので
     # 気づけません (実機で 1 度やりました。doc/melsec.md)。
-    VM_STATE_WORDS = 72
+    VM_STATE_WORDS = 76
 
     # --- 固定領域 ---
     #
@@ -138,6 +138,68 @@ module FaRuby
     # 回すと終わってしまい、年単位で動く PLC に合いません。`break` でしか
     # 終わらないので、上限の比較を飛ばす種別を持たせます。
     FRAME_KIND_LOOP     = 4
+    # `new` が initialize を呼ぶときのフレーム
+    #
+    # **戻り値を写しません。** ふつうの OP_RETURN は呼ばれた側の R[a] を
+    # R[0] (呼んだ側の R[a]) へ写しますが、それでは initialize の戻り値が
+    # 確保したオブジェクトを上書きします。反復のフレームと同じ扱いで、
+    # R[0] に残ったオブジェクトがそのまま呼び出しの値になります。
+    #
+    # **反復の判定 (FRAME_KIND_ITERATE 以上) に入らないよう 0 の側に
+    # 置けません。** 1 比較で済ませている並びを崩さないため、反復の後ろに
+    # 置いて「反復かつ上限なし」の経路から外す判定を 1 つ足しています。
+    FRAME_KIND_NEW      = 5
+    # any? / all? / none? の反復
+    #
+    # **渡す値は each と同じ**で、レシーバが配列なら要素、ハッシュなら鍵と値
+    # です。種別を見ずに **R[0] (レシーバ) の型タグで決めます** — 反復の間
+    # R[0] にはレシーバが残っているので、新しい場所を要りません。
+    #
+    # 種別が持っているのは「ブロックの値をどう使うか」だけです。
+    #   ANY   真で止まって true、尽きたら false
+    #   ALL   偽で止まって false、尽きたら true
+    #   NONE  真で止まって false、尽きたら true
+    #
+    # **FRAME_KIND_ANY 以上が「ブロックの値を見る反復」**です。判定を
+    # 1 比較で済ませているので、間に別の種別を挟まないでください。
+    FRAME_KIND_ANY      = 6
+    FRAME_KIND_ALL      = 7
+    FRAME_KIND_NONE     = 8
+    # `Array.new(8) { |i| }`。**ブロックの値を要素へ書く反復**
+    #
+    # **渡すのは添字です** (times と同じ)。R[0] には確保した配列が入って
+    # いて、それがそのまま呼び出しの値になります。
+    #
+    # **述語の判定は ANY-NONE の範囲で見ます。** この種別もブロックの値を
+    # 見ますが使い方が違うので、「ANY 以上」だけでは `none?` と同じ扱いに
+    # なります (i8080 で実際にそうなり、1 回目で打ち切りました)。
+    # 渡す値の方は「添字か要素か」を種別で見分けます。
+    FRAME_KIND_ARRAY_FILL = 9
+
+    # メソッド番号 => 反復フレームの種別
+    PREDICATE_FRAME_KINDS = {
+      METHOD_ANY_P  => FRAME_KIND_ANY,
+      METHOD_ALL_P  => FRAME_KIND_ALL,
+      METHOD_NONE_P => FRAME_KIND_NONE,
+    }.freeze
+
+    # 種別 => 生成コードのコメントに使う名前
+    FRAME_KIND_NAMES = {
+      FRAME_KIND_ANY  => "any?",
+      FRAME_KIND_ALL  => "all?",
+      FRAME_KIND_NONE => "none?",
+    }.freeze
+
+    # 種別 => [真で止めるか, 止まったときの値]
+    #
+    # **尽きたときの値はその逆**です。3 つとも「止まったときの値」と
+    # 「尽きたときの値」が反対なので、片方だけ持てば足ります。
+    # 生成コードもシミュレータも i8080 のテストもこの表から作ります。
+    PREDICATE_RULES = {
+      FRAME_KIND_ANY  => [true,  true],
+      FRAME_KIND_ALL  => [false, false],
+      FRAME_KIND_NONE => [true,  false],
+    }.freeze
 
     # 配列プール 1 スロットの見出し
     #
@@ -161,6 +223,82 @@ module FaRuby
     # 同じ理由でスロットの大きさも 4 の倍数になります (4 + 12 × 4 = 52)。
     ARRAY_HEADER_WORDS = 4
     ARRAY_LENGTH       = 0
+    # オブジェクトはこの見出しにクラス番号を入れ、値スロットを
+    # インスタンス変数に使う。**配列の要素数と同じ位置**だが、型タグで
+    # 経路が分かれるので混ざらない
+    OBJECT_CLASS       = 0
+
+    # 見出しの予備ワードに置く回収 (GC) の印
+    #
+    # **ビットマップを持たないのはスロットが 32 個あるからです。** 16 ビット
+    # 1 ワードに入らず、VM 状態の空きは +59 の 1 ワードだけです。見出しには
+    # 予備が 3 ワードあるので、そこに置きます (doc/gc.md)。
+    #
+    # **印には到達したときの型タグを入れます。** スロット自身は自分の型を
+    # 持っていないため (+0 は要素数)、これが無いと中身の読み方が決まりません。
+    # 文字列の中身を値スロットとして読むと、バイト列を番号と見て無関係な
+    # スロットをマークします。
+    SLOT_MARK          = 1   # 0 = 未到達、それ以外は到達したときの型タグ
+    SLOT_SCANNED       = 2   # 中身を走査したか (伝播の打ち切り判定)
+
+    # --- GC の作業領域 (配列プールの後ろ) ---
+    #
+    # **予備から 12 ワード取ります。** VM 状態 (72 ワード) を広げると後ろの
+    # 領域が全部ずれて 4 機種とも配置の作り直しになるので、末尾に足して
+    # 既存のアドレスを動かしません。1 インスタンスは 4000 ワードのままです。
+    #
+    # **12 ワードは全部使っています** (2026-11-28 に空き表のしおりで埋まった)。
+    # もう 1 つ要るときは `GC_WORK_WORDS` を増やします — 後ろは予備なので
+    # 既存のアドレスは動きません。
+
+    #
+    # **インデックスレジスタではなくデバイスのワードに置きます。** 確保の
+    # 場所ごとに空いている Z が違い、共通の手順にできないためです。`FOR` の
+    # ループ変数はデバイスでもよいので、走査はここだけで足ります。文字列の
+    # 作業場所を VM 状態に置いてあるのと同じ事情です。
+    GC_WORK_WORDS = 12
+
+    GC_SLOT     = 0   # 走査中のスロット番号 (FOR のループ変数)
+    # **これから使うスロット。** 回収で返ってきたものか、順に渡した ARRAY_SP
+    #
+    # `max_arrays` が「無い」の印です。65535 にしないのは、三菱のワードが
+    # 符号付き (INT) で入らないためです。
+    GC_FOUND    = 1
+    GC_TAG      = 2   # 走査中の型タグ。見出しの印にそのまま入れる
+    # 確保してからレジスタへ書くまでのスロット + 1 (0 = なし)
+    #
+    # **1 つの命令で 2 つ確保するところで要ります** (ハッシュ)。1 つめは
+    # まだどのレジスタからも届かないので、ルート走査では見つかりません。
+    # 使うのは `new_hash` を 2 回確保に直すときです。
+    GC_PINNED   = 3
+    GC_CHANGED  = 4   # 伝播で印が増えたか (到達性を辿るとき)
+    # 借りたインデックスレジスタの退避先
+    #
+    # **確保の場所ごとに空いている Z が違います。** 走査にはアドレスを載せる
+    # Z が 2 本要るので、借りて返します (文字列が Z3 を借りるのと同じ手)。
+    GC_SAVED_Z6 = 5
+    GC_SAVED_Z7 = 6
+    # --- 到達性の伝播で使う ---
+    GC_PASS   = 7    # 何周目か。最悪 max_arrays 周で止まる
+    # 走査中のスロットの見出しのアドレス
+    #
+    # **Z には置けません。** 中身から印を付けるときに Z を使うので、
+    # 走査しているスロットのアドレスが壊れます。
+    GC_HEADER = 8
+    GC_ELEM   = 9    # 中身を見るときの要素番号
+    GC_LIMIT  = 10   # その要素番号の上限
+    # --- 空き表のしおり ---
+    #
+    # **走査のあと、印の付かなかった枠を順に配ります。** 次に見る枠の番号で、
+    # `max_arrays` 以上は「空き表は空 = 走査してから配れ」の印です。
+    #
+    # **これが無いと確保のたびに全走査が乗ります。** `ARRAY_SP` は一度上限に
+    # 届くと戻らないためです (実機で 1 スキャンが 5-10 倍。doc/gc.md)。
+    #
+    # **配った枠に印は立てません。** 印は到達したときの型タグなので、
+    # 「配り済み」を表す値がありません。しおりは戻らないので、これだけで
+    # 二度配りは起きません (i8080 は印も立てています)。
+    GC_CURSOR = 11
 
     # 「フレームが無い」を表す番号。トップレベルで定義されたブロックの定義元
     #
@@ -200,7 +338,9 @@ module FaRuby
     # 全インスタンスで共有する。退避・復元はインスタンスループの外側で
     # 1回だけ行うため、置き場所はインスタンス0のブロック内で足りる。
     # 他のインスタンスの同じ位置は未使用のまま残る (8ワード)。
+    # **21 から 9 ワード (Z1-Z9) です。** 1 ワードではありません
     OFFSET_Z_SAVE          = 21
+    Z_SAVE_WORDS           = 9
 
     # --- 実行中の irep (30 以降) ---
     #
@@ -209,6 +349,18 @@ module FaRuby
     # 引くとスキャンタイムが延びるため、切り替え時にここへ写して使います。
     # 固定領域の位置 (CUR_*) は FM の絶対アドレス。可変領域の位置 (REG_BASE) は
     # ブロック先頭からのオフセットで、生成コードが Z9 を足す。
+    # initialize の名前 ID (ホストが load で書く。無ければ 0)
+    #
+    # `new` は「そのクラスの initialize」を引く必要がありますが、名前の
+    # ID はホストが出会った順に振るので定数になりません。**load のときに
+    # 1 ワード書いておけば、VM は読むだけで済みます。**
+    #
+    # **最初 27 に置いて実機で消えました。** Z の退避は 21 から **9 ワード**
+    # (Z1-Z9) なので 21-29 が埋まっていて、毎スキャン Z7 が上書きして
+    # いました。空きを探すときは幅のあるものを数え落とさないこと
+    # (test_memory_layout.rb が重なりを見ています)。
+    OFFSET_INIT_METHOD_ID  = 15
+
     OFFSET_CUR_IREP        = 30
     OFFSET_FRAME_SP        = 31  # 呼び出しフレームの段数 (0 = トップレベル)
     OFFSET_REG_BASE        = 32  # レジスタ窓の先頭 (ブロック内オフセット)
@@ -306,6 +458,16 @@ module FaRuby
     # クロックパルスの前回の状態。立ち上がりだけを数えるために要ります
     OFFSET_TICK_PREV        = 58
 
+    # any? / all? / none? で反復を打ち切るかどうかの旗 (0 = 続ける)
+    #
+    # **1 つの命令の中でしか生きません。** OP_RETURN が書いてその場で読み、
+    # 次の命令へは持ち越しません。入れ子の `any?` でも 1 ワードで足ります。
+    #
+    # 置き場が +59 なのは、**ここに値スロットを置けない**からです (後ろの
+    # クロックが SLOT_WORDS の倍数に揃っていないといけない)。1 ワードの
+    # 旗ならちょうど収まります。
+    OFFSET_PRED_STOP        = 59
+
     # クロックパルスそのものを持つ値スロット (1 つ 4 ワード)
     #
     # **真偽値として読めるように、値スロットの形で置きます。** 生成スクリプトが
@@ -320,10 +482,23 @@ module FaRuby
     # `VMSLOT[添字]` の配列で指し、添字を「ワード数 / SLOT_WORDS」で求めます。
     # ずれていると手前のスロットを読み、タグが別のワードになります。+59 に
     # 置いたときは 10ms の値ワードをタグとして読み、常に偽になりました
-    # (実機で確認)。+59 は空けたままにします。
+    # (実機で確認)。**+59 は値スロットを置けないので 1 ワードの旗に使います**
+    # (PRED_STOP)。
     OFFSET_CLOCK_10MS       = 60  # 値スロット (60-63)
     OFFSET_CLOCK_100MS      = 64  # 値スロット (64-67)
     OFFSET_CLOCK_1S         = 68  # 値スロット (68-71)
+
+    # `OP_EXT2` の旗 (0 = 次の命令のオペランド b は 1 バイト)
+    #
+    # **mruby は b が 255 を超えると前置命令 `OP_EXT2` を出します** (実測:
+    # 256 個目の名前から)。旗を立てた次の命令だけ b を 2 バイトで読みます。
+    # 取り込みが読み終わったところで落とすので、持ち越しません。
+    #
+    # **VM 状態は SLOT_WORDS の倍数で終わらせます。** 次に来るレジスタ
+    # スタックは値スロットの配列で、三菱は添字を「ワード数 / SLOT_WORDS」で
+    # 求めるためです。1 ワードだけ足すと 73 になってずれるので、72-75 の
+    # 4 ワードを取り、3 ワードは次の旗のために空けておきます
+    OFFSET_EXT2             = 72
 
     # 周期 (ミリ秒) => VM 状態の中の位置
     #
@@ -338,7 +513,8 @@ module FaRuby
       "fixed_device" => FIXED_DEVICE_NAME,
       "max_regs" => 80, "max_bytecode" => 5500,
       "max_pool" => 150, "max_symbols" => 300, "max_globals" => 300,
-      "max_ireps" => 16, "max_frames" => 16, "max_methods" => 64,
+      "max_ireps" => 16, "max_frames" => 16, "max_methods" => 32,
+      "max_classes" => 8,
       "max_arrays" => 32, "max_array_len" => 12,
       "max_string_words" => 500,
     }.freeze
@@ -346,7 +522,8 @@ module FaRuby
     attr_reader :device_name, :base, :instances, :instance_index, :align,
                 :fixed_base, :fixed_align, :fixed_bank,
                 :max_regs, :max_bytecode, :max_pool, :max_symbols, :max_globals,
-                :max_ireps, :max_frames, :max_methods, :max_arrays, :max_array_len,
+                :max_ireps, :max_frames, :max_methods, :max_classes,
+                :max_arrays, :max_array_len,
                 :max_string_words
 
     # faruby_default.yml だけから作った配置 (既定の機種のもの)
@@ -373,6 +550,7 @@ module FaRuby
         max_pool: c["max_pool"], max_symbols: c["max_symbols"],
         max_globals: c["max_globals"], max_ireps: c["max_ireps"],
         max_frames: c["max_frames"], max_methods: c["max_methods"],
+        max_classes: c["max_classes"],
         max_arrays: c["max_arrays"], max_array_len: c["max_array_len"],
         max_string_words: c["max_string_words"],
         fixed_base: c["fixed_base"], fixed_align: c["fixed_align"],
@@ -384,7 +562,7 @@ module FaRuby
     def initialize(device_name: "EM", base: 0, instances: 1, instance_index: 0,
                    align: 1000, max_regs: 80, max_bytecode: 5500,
                    max_pool: 150, max_symbols: 100, max_globals: 100,
-                   max_ireps: 16, max_frames: 16, max_methods: 64,
+                   max_ireps: 16, max_frames: 16, max_methods: 32, max_classes: 8,
                    max_arrays: 16, max_array_len: 12, max_string_words: 500,
                    fixed_base: 0, fixed_align: 1000, fixed_bank: FIXED_BANK,
                    fixed_device_name: FIXED_DEVICE_NAME)
@@ -405,6 +583,7 @@ module FaRuby
       @max_ireps      = Integer(max_ireps)
       @max_frames     = Integer(max_frames)
       @max_methods    = Integer(max_methods)
+      @max_classes    = Integer(max_classes)
       @max_arrays     = Integer(max_arrays)
       @max_array_len  = Integer(max_array_len)
       @max_string_words = Integer(max_string_words)
@@ -420,6 +599,7 @@ module FaRuby
         align: align, max_regs: max_regs, max_bytecode: max_bytecode,
         max_pool: max_pool, max_symbols: max_symbols, max_globals: max_globals,
         max_ireps: max_ireps, max_frames: max_frames, max_methods: max_methods,
+        max_classes: max_classes,
         max_arrays: max_arrays, max_array_len: max_array_len,
         max_string_words: max_string_words,
         fixed_base: fixed_base, fixed_align: fixed_align, fixed_bank: fixed_bank,
@@ -438,11 +618,36 @@ module FaRuby
     def reg_file_base       = vm_state_base + VM_STATE_WORDS
     def frame_stack_base    = reg_file_base + max_regs * SLOT_WORDS
     def method_table_base   = frame_stack_base + max_frames * FRAME_WORDS
-    def general_global_base = method_table_base + max_methods
+    def general_global_base = method_table_base + method_table_words
     def array_pool_base     = general_global_base + max_globals * SLOT_WORDS
 
     # 配列スロット 1 個のワード数。全スロット同じ
     def array_slot_words = ARRAY_HEADER_WORDS + max_array_len * SLOT_WORDS
+
+    # 配列プール全体のワード数
+    def array_pool_words = max_arrays * array_slot_words
+
+    # GC の作業領域。**プールの後ろ、予備から取る**
+    def gc_work_base = array_pool_base + array_pool_words
+
+    def gc_work_addr(offset) = gc_work_base + offset
+
+    def gc_slot_addr     = gc_work_addr(GC_SLOT)
+    def gc_found_addr    = gc_work_addr(GC_FOUND)
+    def gc_tag_addr      = gc_work_addr(GC_TAG)
+    def gc_pinned_addr   = gc_work_addr(GC_PINNED)
+    def gc_changed_addr  = gc_work_addr(GC_CHANGED)
+    def gc_saved_z6_addr = gc_work_addr(GC_SAVED_Z6)
+    def gc_saved_z7_addr = gc_work_addr(GC_SAVED_Z7)
+    def gc_pass_addr     = gc_work_addr(GC_PASS)
+    def gc_header_addr   = gc_work_addr(GC_HEADER)
+    def gc_elem_addr     = gc_work_addr(GC_ELEM)
+    def gc_limit_addr    = gc_work_addr(GC_LIMIT)
+    def gc_cursor_addr   = gc_work_addr(GC_CURSOR)
+
+    # スロットの見出しの中の印のアドレス
+    def slot_mark_addr(index)    = array_slot_addr(index) + SLOT_MARK
+    def slot_scanned_addr(index) = array_slot_addr(index) + SLOT_SCANNED
 
     # このインスタンスの固定ブロック先頭 (FM の絶対アドレス)
     def fixed_origin = fixed_base + instance_index * fixed_instance_size
@@ -492,7 +697,8 @@ module FaRuby
     # 可変領域の合計 (パディングを含まない)
     def content_size
       VM_STATE_WORDS + max_regs * SLOT_WORDS + max_frames * FRAME_WORDS +
-        max_methods + max_globals * SLOT_WORDS + max_arrays * array_slot_words
+        method_table_words + max_globals * SLOT_WORDS + array_pool_words +
+        GC_WORK_WORDS
     end
 
     # 固定領域の合計 (パディングを含まない)
@@ -553,6 +759,7 @@ module FaRuby
     def call_argc_addr       = vm_state_base + OFFSET_CALL_ARGC
     def irep_table_addr_addr = vm_state_base + OFFSET_IREP_TABLE
     def array_sp_addr        = vm_state_base + OFFSET_ARRAY_SP
+    def init_method_id_addr  = vm_state_base + OFFSET_INIT_METHOD_ID
     def str_encoding_addr    = vm_state_base + OFFSET_STR_ENCODING
     def str_fill_addr        = vm_state_base + OFFSET_STR_FILL
     def str_index_addr       = vm_state_base + OFFSET_STR_INDEX
@@ -594,6 +801,8 @@ module FaRuby
 
     # 振り分け用のオペコード番号 (インスタンスごと)
     def dispatch_addr = vm_state_base + OFFSET_DISPATCH
+    def pred_stop_addr = vm_state_base + OFFSET_PRED_STOP
+    def ext2_addr      = vm_state_base + OFFSET_EXT2
 
     # --- ブロック内オフセット ---
 
@@ -625,7 +834,15 @@ module FaRuby
     def frame_addr(index)      = frame_stack_base + index * FRAME_WORDS
 
     # ユーザー定義メソッド ID => 本体の irep 番号 (0 = 未定義)
-    def method_table_addr(id)  = method_table_base + id
+# メソッド表は **クラス × 名前**
+    #
+    # **呼ぶ側はレシーバのクラスを知りません。** `c.value` の `c` がどの
+    # クラスかは実行時に決まるので、探索も実行時です。1 本の表 (名前 → irep)
+    # では、2 つのクラスが同じ名前を定義した時点で衝突します。
+    #
+    # 0 行目はトップレベル (`main`) です。
+    def method_table_words = max_classes * max_methods
+    def method_table_addr(class_number, id) = method_table_base + class_number * max_methods + id
 
     # 汎用グローバル変数。デバイスマッピングテーブルには「値ワード」の
     # アドレスを格納するため、GETGV/SETGV の EM デバイス経路をそのまま流用できる
@@ -659,7 +876,8 @@ module FaRuby
         ["呼び出しスタック",  frame_stack_base,    method_table_base - 1],
         ["メソッド表",        method_table_base,   general_global_base - 1],
         ["汎用グローバル変数", general_global_base, array_pool_base - 1],
-        ["配列プール",        array_pool_base,     array_pool_base + max_arrays * array_slot_words - 1],
+        ["配列プール",        array_pool_base,     array_pool_base + array_pool_words - 1],
+        ["GC作業領域",        gc_work_base,        gc_work_base + GC_WORK_WORDS - 1],
       ]
       list << ["予備 (端数調整)", origin + content_size, origin + instance_size - 1] if padding.positive?
       list.map { |name, from, to| [name, from, to, to - from + 1] }
@@ -671,7 +889,8 @@ module FaRuby
         ["IREPテーブル", irep_table_base,   bytecode_base - 1],
         ["バイトコード", bytecode_base,     pool_base - 1],
         ["定数プール",   pool_base,         device_table_base - 1],
-        ["シンボル表",   device_table_base, device_table_base + max_symbols * DEVICE_TABLE_STRIDE - 1],
+        ["シンボル表",   device_table_base, string_pool_base - 1],
+        ["文字列定数",   string_pool_base,  string_pool_base + max_string_words - 1],
       ]
       if fixed_padding.positive?
         list << ["予備 (端数調整)", fixed_origin + fixed_content_size,
@@ -702,18 +921,44 @@ module FaRuby
       { "max_regs" => @max_regs, "max_bytecode" => @max_bytecode, "max_pool" => @max_pool,
         "max_symbols" => @max_symbols, "max_globals" => @max_globals,
         "max_ireps" => @max_ireps, "max_frames" => @max_frames,
-        "max_methods" => @max_methods, "max_arrays" => @max_arrays,
+        "max_methods" => @max_methods, "max_classes" => @max_classes,
+        "max_arrays" => @max_arrays,
         "max_array_len" => @max_array_len }.each do |name, value|
         raise LayoutError, "#{name} は 1 以上にしてください (#{value})" if value < 1
       end
 
       # **オフセットはインデックスレジスタに載せます。** 基点はリテラルなので
       # バンクをまたいでも構いませんが、ここは 16 ビットに収めます
-      return if fixed_last_addr <= MAX_FIXED_OFFSET
+      if fixed_last_addr > MAX_FIXED_OFFSET
+        raise LayoutError, "固定領域が大きすぎます " \
+                           "(先頭から #{fixed_last_addr} ワード目 > #{MAX_FIXED_OFFSET})。" \
+                           "**インデックスレジスタが 16 ビットです**"
+      end
 
-      raise LayoutError, "固定領域が大きすぎます " \
-                         "(先頭から #{fixed_last_addr} ワード目 > #{MAX_FIXED_OFFSET})。" \
-                         "**インデックスレジスタが 16 ビットです**"
+      validate_fixed_device!
+    end
+
+    # 固定領域がデバイスの外に出ていないか
+    #
+    # **ZF は 4 バンク (131072 ワード) で終わりです。** 基点はリテラルなので
+    # 16 ビットの検査では引っ掛からず、いままでは `ZF131072` 以降を黙って
+    # 出していました (1 インスタンス 32768 ワードで 2 台にすると起きる)。
+    #
+    # ZR (三菱) の容量はファイルレジスタ設定で変わり、ホストからは分からない
+    # ので見ません。**符号付き INT の上限は機種側で見ます**
+    # (`tools/devices.rb` の MelsecDevices)。
+    def validate_fixed_device!
+      return unless fixed_device_name == FIXED_DEVICE_NAME
+
+      last = fixed_host_addr(fixed_last_addr)
+      limit = FIXED_BANK_SIZE * 4 - 1
+      return if last <= limit
+
+      raise LayoutError, "固定領域が #{fixed_device_name} の外に出ます " \
+                         "(#{fixed_device_name}#{last} > #{fixed_device_name}#{limit})。" \
+                         "**#{fixed_device_name} は #{FIXED_BANK_SIZE} ワード × 4 バンクです** " \
+                         "(fixed_bank #{fixed_bank} / 1 インスタンス #{fixed_instance_size} ワード × " \
+                         "#{instances})"
     end
   end
 end
