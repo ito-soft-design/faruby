@@ -227,6 +227,31 @@ IDENTITY_BLOCK_NREGS = 2
 OP_RETURN_CODE =
   OpcodeTable::MRUBY_OPCODES.find { |_, (name, _)| name == :OP_RETURN }.first
 
+# 読み書きのメソッドを組み立てるのに使う命令
+#
+# **ホストで irep を合成します** (`attr_accessor`)。恒等ブロックと同じ手です。
+OP_ENTER_CODE =
+  OpcodeTable::MRUBY_OPCODES.find { |_, (name, _)| name == :OP_ENTER }.first
+OP_GETIV_CODE =
+  OpcodeTable::MRUBY_OPCODES.find { |_, (name, _)| name == :OP_GETIV }.first
+OP_SETIV_CODE =
+  OpcodeTable::MRUBY_OPCODES.find { |_, (name, _)| name == :OP_SETIV }.first
+OP_NOP_CODE =
+  OpcodeTable::MRUBY_OPCODES.find { |_, (name, _)| name == :OP_NOP }.first
+
+# `attr_*` が作るメソッドの種類
+ATTR_METHODS = {
+  "attr_accessor" => %i[reader writer],
+  "attr_reader"   => %i[reader],
+  "attr_writer"   => %i[writer],
+}.freeze
+
+# 合成するメソッドのレジスタ数。R[0] (self) と R[1] (値) で足りる
+ACCESSOR_NREGS = 2
+
+# 引数 1 個の `OP_ENTER` (aspec = 0x040000 の上位バイト)
+ASPEC_ONE_REQUIRED = 4
+
     # プログラムに出てくるクラス名 => クラス番号
     #
     # **クラスはコンパイル時に分かります。** `OP_CLASS` のオペランドから名前を
@@ -257,8 +282,12 @@ OP_RETURN_CODE =
     end
 
     # その命令のシンボルオペランドを全 irep から集める
+    #
+    # **見るのは木だけです。** 合成した irep (`attr_accessor` の読み書き) は
+    # クラス名も定数も持たないので足しても何も増えません。**`irep_entries` を
+    # 見ると再入します** — あちらは合成のために `class_of_irep` を呼びます
     def symbol_operands_of(opcodes)
-      irep_entries.flat_map { |entry|
+      tree_entries.flat_map { |entry|
         Disassembler.new(entry[:irep]).disassemble.filter_map do |inst|
           next unless opcodes.include?(inst[:name])
 
@@ -302,7 +331,9 @@ OP_RETURN_CODE =
     # なっていれば、実行時に定義されるかどうかは分かりません。見るのは
     # 「どの irep にも無い」ことだけなので、見逃しはあっても誤検出はありません。
     def check_undefined_methods(ireps)
-      defined_names = []
+      # **`attr_accessor` が作る名前も定義済みです。** `OP_DEF` は出ませんが、
+      # ホストがメソッド表へ登録します
+      defined_names = accessors.map { |a| a[:method] }
       called = {}
       ireps.each_with_index do |irep, index|
         Disassembler.new(irep).disassemble.each do |inst|
@@ -314,6 +345,10 @@ OP_RETURN_CODE =
           next unless name
 
           defined_names << name if inst[:name] == :OP_DEF
+          # **`attr_*` はホストが受け持ちます。** 呼び出しは転送のときに NOP へ
+          # 潰すので、定義を探す相手ではありません
+          next if ATTR_METHODS.key?(name)
+
           called[name] ||= index unless inst[:name] == :OP_DEF || BUILTIN_METHODS.key?(name)
         end
       end
@@ -433,7 +468,7 @@ OP_RETURN_CODE =
       @class_of_irep ||= begin
         owner = { 0 => CLASS_MAIN }
         @singleton_numbers = {}
-        irep_entries.each_with_index do |entry, index|
+        tree_entries.each_with_index do |entry, index|
           in_register = {}
           procs = {}
           Disassembler.new(entry[:irep]).disassemble.each do |inst|
@@ -502,7 +537,7 @@ OP_RETURN_CODE =
       @ivar_indexes ||= begin
         table = {}
         irep_entries.each_with_index do |entry, index|
-          number = class_of_irep[index]
+          number = owner_of_irep(index)
           next if number.nil? || number == CLASS_MAIN
 
           names = table[number] ||= {}
@@ -599,6 +634,17 @@ OP_RETURN_CODE =
       layout.method_table_words.times do |i|
         image[layout.method_table_base + i] = METHOD_UNDEFINED
       end
+
+      # **`attr_accessor` の読み書きはここで登録します。** 実行時に定義する
+      # 命令が無いためで、リセットはメソッド表を消しません。呼ぶ側が無い
+      # 名前には ID が振られないので、そのときは何も書きません
+      accessor_entries.each do |entry|
+        id = method_ids[entry[:accessor][:method]]
+        next unless id
+
+        image[layout.method_table_addr(entry[:accessor][:class_number], id)] =
+          entry[:index]
+      end
       # 実行はトップレベルの irep から始まる
       current_irep_state(top).each { |addr, value| image[addr] = value }
 
@@ -636,7 +682,7 @@ OP_RETURN_CODE =
       irep_entries.each do |entry|
         irep_table_words(entry).each { |addr, value| image[addr] = value }
 
-        entry[:irep].instructions.each_byte.each_with_index do |b, i|
+        bytecode_bytes(entry).each_with_index do |b, i|
           image[entry[:bytecode_base] + i] = b
         end
 
@@ -761,7 +807,7 @@ OP_RETURN_CODE =
           # **`@n` の行き先は irep の属するクラスで決まります。**
           # クラスのメソッドならオブジェクトの中、トップレベルなら
           # 今までどおり汎用グローバルのスロットです
-          owner = class_of_irep[irep_index]
+          owner = owner_of_irep(irep_index)
           entry[:irep].symbols.each_with_index.map do |sym, idx|
             symbol_mapping(sym, entry[:symbol_base] + idx * DEVICE_TABLE_STRIDE,
                            idx, slots, method_ids, owner)
@@ -1002,13 +1048,11 @@ OP_RETURN_CODE =
 
     # 階層ごとに並べ、領域内の位置を先頭から詰めて決める
     def build_irep_entries
-      entries = [{ irep: @irep }]
-      index = 0
-      while index < entries.size
-        entries[index][:first_child] = entries.size
-        entries.concat(entries[index][:irep].children.map { |child| { irep: child } })
-        index += 1
-      end
+      entries = tree_entries.dup
+
+      # **読み書きのメソッドは木の後ろに足します** (`attr_accessor`)。
+      # 恒等ブロックより前です — あちらは「最後」が約束なので
+      entries.concat(accessor_entries)
 
       # **恒等ブロックは最後に足します。** VM は `num_ireps - 1` で引くので、
       # 位置が約束です (test_constants.rb が最後であることを確かめています)
@@ -1029,6 +1073,23 @@ OP_RETURN_CODE =
       entries
     end
 
+    # irep の木。**合成したものを含みません**
+    #
+    # **持ち主 (`class_of_irep`) はここだけを見ます。** 合成した irep は
+    # 後ろに足すので、木の番号は動きません。
+    def tree_entries
+      @tree_entries ||= begin
+        entries = [{ irep: @irep }]
+        index = 0
+        while index < entries.size
+          entries[index][:first_child] = entries.size
+          entries.concat(entries[index][:irep].children.map { |child| { irep: child } })
+          index += 1
+        end
+        entries
+      end
+    end
+
     # ブロック無しの述語 (`a.all?`) を呼んでいるか
     #
     # **ブロック付き (`OP_SENDB`) は数えません。** 恒等ブロックが要るのは
@@ -1041,6 +1102,123 @@ OP_RETURN_CODE =
         PREDICATE_NAMES.include?(irep.symbols[inst[:operands][1].to_i])
       end
       found || irep.children.any? { |child| blockless_predicate?(child) }
+    end
+
+    # `attr_accessor` が作る読み書きのメソッド
+    #
+    # **ホストで合成します。** Ruby では「メソッドを定義するメソッド」ですが、
+    # コンパイル時に形が見えるので実行時に作る必要がありません。
+    #
+    #   OP_LOADSYM R[2] = :n
+    #   OP_SSEND   R[1] = self.attr_accessor(1 args)
+    #
+    # 読み手は `OP_ENTER` + `OP_GETIV` + `OP_RETURN` の 9 バイトです。
+    # 登録はメソッド表へ**転送のときに書きます** (`memory_image`) —
+    # リセットが消すのはレジスタと汎用グローバルだけなので残ります。
+    def accessors
+      @accessors ||= tree_entries.each_with_index.flat_map { |entry, index|
+        found = attr_calls(entry[:irep])
+        next [] if found.empty?
+
+        # **潰す範囲は覚えるだけです。** irep は呼ぶ側と共有しているので
+        # 書き換えません (同じ irep で 2 回 `PlcCodegen` を作ると、2 回目に
+        # 見つからなくなります)
+        attr_nops[index] = found.map { |f| f[2] }
+
+        owner = class_of_irep[index] || CLASS_MAIN
+        if singleton_class_numbers.include?(owner)
+          raise CodegenError,
+                "クラスメソッドの中では attr_accessor を使えません。" \
+                "**self がクラスなので `@` の置き場所がありません**"
+        end
+
+        found.flat_map do |name, kinds|
+          kinds.map do |kind|
+            { class_number: owner, ivar: "@#{name}", kind: kind,
+              method: kind == :reader ? name : "#{name}=" }
+          end
+        end
+      }
+    end
+
+    # 合成した読み書きのメソッドの irep エントリ
+    def accessor_entries
+      @accessor_entries ||= accessors.each_with_index.map do |accessor, i|
+        irep = accessor_irep(accessor)
+        { irep: irep, first_child: tree_entries.size + i + 1, accessor: accessor }
+      end
+    end
+
+    # irep の持ち主。**合成した irep はその場で持ち主が決まっています**
+    def owner_of_irep(index)
+      irep_entries[index][:accessor]&.fetch(:class_number) || class_of_irep[index]
+    end
+
+    # `attr_*` の呼び出しを見つけ、**見つけたものは NOP に潰す**
+    #
+    # 潰さないと実行時に「そんなメソッドは無い」で止まります。長さは変えない
+    # ので、飛び先も irep の大きさもそのままです。
+    def attr_calls(irep)
+      bytes = irep.instructions.bytes   # 末尾の範囲を出すのに使う
+      loaded = {}
+      found = []
+      instructions = Disassembler.new(irep).disassemble
+      instructions.each_with_index do |inst, i|
+        a, b, c = inst[:operands]
+        if inst[:name] == :OP_LOADSYM
+          loaded[a.to_i] = irep.symbols[b.to_i]
+          next
+        end
+        next unless PLAIN_SEND_OPCODES.include?(inst[:name])
+
+        kinds = ATTR_METHODS[irep.symbols[b.to_i]] or next
+        names = (1..c.to_i).map { |k| loaded[a.to_i + k] }
+        if names.empty? || names.any?(&:nil?)
+          raise CodegenError,
+                "#{irep.symbols[b.to_i]} にはシンボルを直に書いてください " \
+                "(`attr_accessor :name`)。変数や文字列は読めません"
+        end
+
+        finish = instructions[i + 1] ? instructions[i + 1][:offset] : bytes.size
+        names.each { |name| found << [name, kinds, inst[:offset]...finish] }
+      end
+      found
+    end
+
+    # irep の番号 => NOP に潰すバイトの範囲
+    def attr_nops = @attr_nops ||= {}
+
+    # 転送するバイト列。**`attr_*` の呼び出しをここで潰します**
+    #
+    # 潰さないと実行時に「そんなメソッドは無い」で止まります。長さは変えない
+    # ので、飛び先も irep の大きさもそのままです。
+    def bytecode_bytes(entry)
+      bytes = entry[:irep].instructions.bytes
+      (attr_nops[entry[:index]] || []).each do |range|
+        range.each { |pc| bytes[pc] = OP_NOP_CODE }
+      end
+      bytes
+    end
+
+    # 読み手か書き手の irep を 1 つ組み立てる
+    #
+    # **シンボル表には `@n` だけが入ります。** 何番目のインスタンス変数かは
+    # `device_mappings` が持ち主のクラスから解決します。
+    def accessor_irep(accessor)
+      irep = Irep.new
+      irep.nlocals = ACCESSOR_NREGS
+      irep.nregs   = ACCESSOR_NREGS
+      body =
+        if accessor[:kind] == :reader
+          [OP_ENTER_CODE, 0, 0, 0, OP_GETIV_CODE, 1, 0, OP_RETURN_CODE, 1]
+        else
+          [OP_ENTER_CODE, ASPEC_ONE_REQUIRED, 0, 0, OP_SETIV_CODE, 1, 0,
+           OP_RETURN_CODE, 1]
+        end
+      irep.ilen = body.size
+      irep.instructions = body.pack("C*")
+      irep.add_symbol(accessor[:ivar])
+      irep
     end
 
     # 中身をそのまま返すブロック。`a.all?` を `a.all? { |x| x }` にする

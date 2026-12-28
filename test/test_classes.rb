@@ -715,4 +715,197 @@ class TestClasses < Minitest::Test
 
     assert_includes error.message, "@n"
   end
+  # --- attr_accessor ---
+
+  # **読み書きのメソッドはホストが合成します。** `OP_DEF` は出ません
+  def test_attr_accessor_reads_and_writes
+    sim, = run_source(<<~SRC)
+      class Counter
+        attr_accessor :n
+      end
+      c = Counter.new
+      c.n = 7
+      $DM0 = c.n
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 7, dm0(sim)
+  end
+
+  def test_attr_reader_only_reads
+    sim, = run_source(<<~SRC)
+      class Counter
+        attr_reader :n
+
+        def initialize
+          @n = 5
+        end
+      end
+      $DM0 = Counter.new.n
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 5, dm0(sim)
+  end
+
+  def test_attr_writer_only_writes
+    sim, = run_source(<<~SRC)
+      class Counter
+        attr_writer :n
+
+        def peek
+          @n
+        end
+      end
+      c = Counter.new
+      c.n = 3
+      $DM0 = c.peek
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 3, dm0(sim)
+  end
+
+  # 名前は 1 行に何個でも書ける
+  def test_attr_accessor_takes_several_names
+    sim, = run_source(<<~SRC)
+      class Point
+        attr_accessor :x, :y
+      end
+      p1 = Point.new
+      p1.x = 1
+      p1.y = 2
+      $DM0 = p1.x + p1.y
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 3, dm0(sim)
+  end
+
+  # **オブジェクトごとに別の場所です** (`@n` と同じ仕組みなので当然ですが)
+  def test_accessors_keep_objects_apart
+    sim, = run_source(<<~SRC)
+      class Cell
+        attr_accessor :v
+      end
+      a = Cell.new
+      b = Cell.new
+      a.v = 4
+      b.v = 9
+      $DM0 = b.v - a.v
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 5, dm0(sim)
+  end
+
+  # **VM に足すものはありません。** 合成した irep は木の後ろに付く
+  def test_accessors_are_synthesised_ireps
+    codegen = FaRuby::PlcCodegen.new(compile(<<~SRC))
+      class Counter
+        attr_accessor :n
+      end
+      c = Counter.new
+      c.n = 1
+      $DM0 = c.n
+    SRC
+    entries = codegen.send(:irep_entries)
+    synthesised = entries.select { |e| e[:accessor] }
+
+    assert_equal 2, synthesised.size, "読み手と書き手の 2 つ"
+    assert_equal %w[n n=], synthesised.map { |e| e[:accessor][:method] }
+    assert_equal entries.size - 2, synthesised.first[:index], "木の後ろに付いていない"
+    assert(synthesised.all? { |e| e[:irep].ilen == 9 }, "9 バイトではない")
+  end
+
+  # 呼ぶ側が無い名前は登録しない (メソッド表の枠を使わない)
+  def test_the_method_table_holds_the_accessors
+    codegen = FaRuby::PlcCodegen.new(compile(<<~SRC))
+      class Counter
+        attr_accessor :n
+      end
+      $DM0 = Counter.new.n
+    SRC
+    image = codegen.memory_image
+    number = codegen.class_numbers.fetch("Counter")
+    reader = codegen.send(:irep_entries).find { |e| e[:accessor]&.fetch(:method) == "n" }
+
+    assert_equal reader[:index],
+                 image[layout.method_table_addr(number, codegen.method_ids.fetch("n"))]
+    refute codegen.method_ids.key?("n="), "呼んでいない書き手に ID を振っている"
+  end
+
+  # **`attr_accessor` の呼び出しは転送するバイト列で NOP に潰します**
+  #
+  # **irep は書き換えません。** 呼ぶ側と共有しているので、書き換えると
+  # 同じ irep で 2 回 `PlcCodegen` を作ったときに 2 回目で見失います
+  # (シミュレータが実際にそうします)。
+  def test_the_attr_call_is_replaced_with_nops
+    irep = compile(<<~SRC)
+      class Counter
+        attr_accessor :n
+      end
+      $DM0 = Counter.new.n
+    SRC
+    codegen = FaRuby::PlcCodegen.new(irep)
+    image = codegen.fixed_image
+    body = codegen.send(:irep_entries).find { |e| e[:irep].symbols.include?("attr_accessor") }
+    transferred = (0...body[:irep].ilen).map { |i| image[body[:bytecode_base] + i] }
+
+    send_at = FaRuby::Disassembler.new(body[:irep]).disassemble
+                                  .find { |i| i[:name] == :OP_SSEND }[:offset]
+
+    assert_includes body[:irep].instructions.bytes, 0x2D, "irep から呼び出しが消えている"
+    refute_includes transferred, 0x2D, "転送するバイト列に呼び出しが残っている"
+    assert_equal [0, 0, 0, 0], transferred[send_at, 4], "呼び出しの 4 バイトが NOP でない"
+  end
+
+  # 同じ irep で 2 回 codegen を作っても同じものが出る
+  def test_accessors_survive_a_second_codegen
+    irep = compile(<<~SRC)
+      class Counter
+        attr_accessor :n
+      end
+      $DM0 = Counter.new.n
+    SRC
+    first = FaRuby::PlcCodegen.new(irep)
+    first.validate!
+    second = FaRuby::PlcCodegen.new(irep)
+    second.validate!
+
+    assert_equal first.send(:accessors), second.send(:accessors)
+  end
+
+  # クラスメソッドの中では self がクラスなので置き場所が無い
+  def test_attr_accessor_in_a_singleton_class_stops
+    irep = compile(<<~SRC)
+      class Counter
+        class << self
+          attr_accessor :n
+        end
+      end
+    SRC
+
+    error = assert_raises(FaRuby::CodegenError) do
+      FaRuby::PlcCodegen.new(irep).validate!
+    end
+
+    assert_includes error.message, "attr_accessor"
+  end
+
+  # シンボル以外を渡したら転送前に止める
+  def test_attr_accessor_needs_a_literal_symbol
+    irep = compile(<<~SRC)
+      class Counter
+        name = :n
+        attr_accessor name
+      end
+    SRC
+
+    error = assert_raises(FaRuby::CodegenError) do
+      FaRuby::PlcCodegen.new(irep).validate!
+    end
+
+    assert_includes error.message, "シンボル"
+  end
 end

@@ -617,6 +617,36 @@ $DM0 = Counter.new.up   # 2。オブジェクトをまたいで共有される
 継承は未対応なので、親まで遡る探索はありません。
 **トップレベルの `@@` は止めます** — Ruby も 3.0 以降エラーにします。
 
+### attr_accessor
+
+**`attr_accessor` / `attr_reader` / `attr_writer` が使えます。**
+
+```ruby
+class Tank
+  attr_accessor :level
+  attr_reader :cap
+
+  def initialize
+    @level = 0
+    @cap = 100
+  end
+end
+
+t = Tank.new
+t.level = 30
+$DM0 = t.level    # 30
+$DM1 = t.cap      # 100
+```
+
+名前は 1 行に何個でも並べられます (`attr_accessor :x, :y`)。
+
+| | |
+|---|---|
+| 置き場所 | `@foo` と同じ**オブジェクトの中**です。読み書きのメソッドが増えるだけ |
+| 枠 | 名前 1 つにつき **irep を 1-2 個**使います (384 個。読み手と書き手で 1 つずつ) |
+| 書き方 | **シンボルを直に書いてください。** `attr_accessor name` のように変数を渡すと転送前に止まります |
+| クラスメソッド | `class << self` の中では使えません ([クラスメソッド](#クラスメソッド)と同じ理由) |
+
 ### クラスメソッド
 
 **`def self.名前` が使えます。** `class << self` も同じです。
@@ -1201,7 +1231,8 @@ rake bench
 - `nil` / `true` / `false` と整数の区別 (`if 0` は Ruby と同じく真)
 - 実数 (単精度)。整数と混ざると Ruby と同じく実数になる
 - グローバル変数と PLC デバイスの読み書き
-- クラス (`class` / `new` / `initialize` / `@foo` / `@@foo` / `def self.`)。継承は未対応
+- クラス (`class` / `new` / `initialize` / `@foo` / `@@foo` / `def self.` /
+  `attr_accessor`)。継承は未対応
 - インスタンス変数 (`@foo`)
 - 実行時に決めたアドレスへのデバイスアクセス (`$DM[600 + i]`)
 - 複数プログラムの並行実行 (既定は 1。`memory.instances` で増やせます)
