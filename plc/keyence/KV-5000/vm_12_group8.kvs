@@ -148,6 +148,42 @@ IF EM54:Z9 <= 105 THEN
       EM1.L:Z1 = EM8:Z9
       EM0:Z1 = 6
 
+    ELSE IF EM6:Z9 = 98 THEN
+      ' OP_SCLASS (B): R[a] = R[a] の特異クラス (クラスメソッドの定義先)
+      Z1 = EM0:Z9 + EM33:Z9
+      EM7:Z9 = ZF98304:Z1
+      EM0:Z9 = EM0:Z9 + 1
+      EM72:Z9 = 0
+      Z1 = EM7:Z9 * 4 + EM32:Z9 + Z9
+      IF EM0:Z1 = 13 THEN
+        ' クラス表 (クラス番号 => 特異クラスの番号)
+        Z3 = EM38:Z9 + 31672 + EM1:Z1
+        Z5 = ZF98304:Z3   ' 特異クラスの番号
+        IF Z5 = 0 THEN
+          ' このクラスに def self. が無い
+          EM1:Z9 = 3
+          EM2:Z9 = 3
+          BREAK
+        END IF
+        EM1.L:Z1 = Z5
+        EM0:Z1 = 13
+      ELSE
+        IF EM0:Z1 = 10 THEN
+          ' main だけ。ふつうのオブジェクトは特異メソッドを持てない
+          IF EM1:Z1 <> 0 THEN
+            EM1:Z9 = 3
+            EM2:Z9 = 3
+            BREAK
+          END IF
+          EM1.L:Z1 = 0
+          EM0:Z1 = 13
+        ELSE
+          EM1:Z9 = 3
+          EM2:Z9 = 3
+          BREAK
+        END IF
+      END IF
+
     ELSE IF EM6:Z9 = 99 THEN
       ' OP_TCLASS (B): R[a] = 定義先クラス (self。トップレベルは main)
       Z1 = EM0:Z9 + EM33:Z9

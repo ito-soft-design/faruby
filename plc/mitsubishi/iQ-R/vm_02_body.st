@@ -423,12 +423,13 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
   ELSIF VMCURRENTOPCODE <= 28 THEN
     (* オペコード 0x12 - 0x1C *)
     IF VMCURRENTOPCODE = 18 THEN
-      (* OP_LOADSELF (B): R[a] = self (main) *)
+      (* OP_LOADSELF (B): R[a] = self (R[0]) *)
       VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
       VMPC := VMPC + 1;
       VMEXT2 := 0;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
-      VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 10;
+      (* self は R[0]。クラス本体ではそのクラス *)
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := VMSLOT[VMREGSLOT + 0].SLNUM;
+      VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := VMSLOT[VMREGSLOT + 0].SLTAG;
 
     ELSIF VMCURRENTOPCODE = 19 THEN
       (* OP_LOADT (B): R[a] = true *)
@@ -6859,7 +6860,15 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
         (* 探索の行。レシーバのクラス (main は 0 行目) *)
         Z7 := 0;
         IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 13 THEN
-          Z7 := VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+          (* レシーバがクラスそのもの。クラスメソッドの行を引く *)
+          Z3 := VMIREPTABLE + 31672 + VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+          Z7 := ZR0Z3;
+          IF Z7 = 0 THEN
+            (* このクラスに def self. が無い *)
+            VMSTATUS := 3;
+            VMERROR := 3;
+            EXIT;
+          END_IF;
         END_IF;
         IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 10 THEN
           (* オブジェクトは見出しのクラス番号。値は スロット + 1 (0 は main) *)
@@ -10059,6 +10068,40 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
       (* OP_DEF の戻り値はメソッド名の Symbol。トップレベルでは捨てられる *)
       VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(VMOPERANDB);
       VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 6;
+
+    ELSIF VMCURRENTOPCODE = 98 THEN
+      (* OP_SCLASS (B): R[a] = R[a] の特異クラス (クラスメソッドの定義先) *)
+      VMOPERANDA := VMCODE[VMPC + VMCURBYTECODE];
+      VMPC := VMPC + 1;
+      VMEXT2 := 0;
+      IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 13 THEN
+        (* クラス表 (クラス番号 => 特異クラスの番号) *)
+        Z3 := VMIREPTABLE + 31672 + VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0;
+        Z5 := ZR0Z3;   (* 特異クラスの番号 *)
+        IF Z5 = 0 THEN
+          (* このクラスに def self. が無い *)
+          VMSTATUS := 3;
+          VMERROR := 3;
+          EXIT;
+        END_IF;
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := INT_TO_DINT(Z5);
+        VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 13;
+      ELSE
+        IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG = 10 THEN
+          (* main だけ。ふつうのオブジェクトは特異メソッドを持てない *)
+          IF VMSLOTW[VMREGSLOT + VMOPERANDA].SLW0 <> 0 THEN
+            VMSTATUS := 3;
+            VMERROR := 3;
+            EXIT;
+          END_IF;
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLNUM := 0;
+          VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG := 13;
+        ELSE
+          VMSTATUS := 3;
+          VMERROR := 3;
+          EXIT;
+        END_IF;
+      END_IF;
 
     ELSIF VMCURRENTOPCODE = 99 THEN
       (* OP_TCLASS (B): R[a] = 定義先クラス (self。トップレベルは main) *)

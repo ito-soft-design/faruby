@@ -95,7 +95,7 @@ class TestMelsecLabels < Minitest::Test
     layout = FaRuby::MemoryLayout.new(
       device_name: "D", base: 4000, align: 4000,
       fixed_base: 0, fixed_align: 32_768, fixed_device_name: "ZR",
-      max_ireps: 384, max_bytecode: 21_096, max_pool: 400,
+      max_ireps: 384, max_bytecode: 21_088, max_pool: 400,
       max_symbols: 1000, max_string_words: 3000
     )
     assert_equal layout.fixed_instance_size, layout.fixed_content_size

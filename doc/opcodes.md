@@ -1,6 +1,6 @@
 # 対応オペコード一覧
 
-mruby 3.x 可変長バイトコード形式に基づきます。実装済みは 68 命令です。
+mruby 3.x 可変長バイトコード形式に基づきます。実装済みは 69 命令です。
 
 この一覧は [tools/opcode_table.rb](../tools/opcode_table.rb) の内容を説明する
 ものです。命令の追加・変更はそちらを直し、`rake vm_core` で再生成します。
@@ -274,6 +274,7 @@ R[2]-R[7] を読みます。
 | 0x58 | 88 | OP_METHOD | BB | R[a] = 子 irep b への参照 |
 | 0x5F | 95 | OP_DEF | BB | メソッド表に symbols[b] = R[a+1] を登録 |
 | 0x63 | 99 | OP_TCLASS | B | R[a] = 定義先クラス (self。トップレベルは main) |
+| 0x62 | 98 | OP_SCLASS | B | R[a] = R[a] の特異クラス (クラスメソッドの定義先) |
 | 0x5C | 92 | OP_CLASS | BB | R[a] = クラス symbols[b] |
 | 0x1D | 29 | OP_GETCONST | BB | R[a] = 定数 symbols[b] (クラス) |
 | 0x5E | 94 | OP_EXEC | BB | クラス本体 (子 irep b) を R[a] を self として実行 |
@@ -289,6 +290,11 @@ R[2]-R[7] を読みます。
 本体を走らせる `OP_EXEC` だけがフレームを積み、メソッド呼び出しと同じ
 経路を通ります。**メソッド表は クラス × 名前**で、行はレシーバのクラスで
 決まります。設計は [クラスの計画](classes.md)。
+
+**クラスメソッドは特異クラスの行に入ります。** `def self.limit` は
+`OP_LOADSELF` + `OP_SCLASS` + `OP_METHOD` + `OP_DEF` の 4 命令で、
+`OP_SCLASS` がクラス表を引いて定義先を特異クラスに切り替えます。呼ぶ側
+(`Counter.limit`) も同じ表を引くので、`Counter#limit` とは別の行になります。
 
 **組み込みメソッドは呼び出しフレームを作りません。** 引数は R[a+1] から
 連続して並び、結果は R[a] に返るため、その場で計算して置き換えるだけで

@@ -215,6 +215,9 @@ module FaRuby
     # R[a] = self (OP_TCLASS)。**クラス本体ではそのクラスになります**
     def target_class(name) = move_reg_from_self(name)
 
+    # R[a] = self (OP_LOADSELF)。クラス本体ではそのクラス
+    def load_self(name) = move_reg_from_self(name)
+
     # R[a] = R[0]
     def move_reg_from_self(name)
       write_slot(operand(name), read_reg_tag(0), read_reg(0))
@@ -857,6 +860,35 @@ module FaRuby
       @em.read_u16(layout.array_slot_addr(value - 1) + MemoryLayout::OBJECT_CLASS)
     end
 
+    # R[a] = R[a] の特異クラス (OP_SCLASS)
+    #
+    # **`def self.limit` と `class << self` がこれを出します。** クラスの
+    # 特異クラスはホストが番号を振ってクラス表に入れてあるので、読んで
+    # 置き換えるだけです。トップレベルの `def self.` は main の行
+    # (0 行目) で、ふつうの `def` と同じところに入ります。
+    def singleton_class_of(name, error_code)
+      index = operand(name)
+      case read_reg_tag(index)
+      when TT_CLASS
+        singleton = singleton_of(read_reg(index))
+        return vm_error(error_code) if singleton == CLASS_SINGLETON_NONE
+
+        write_slot(index, TT_CLASS, singleton)
+      when TT_OBJECT
+        # main だけ。ふつうのオブジェクトの特異メソッドは持てない
+        return vm_error(error_code) unless read_reg(index).zero?
+
+        write_slot(index, TT_CLASS, CLASS_MAIN)
+      else
+        vm_error(error_code)
+      end
+    end
+
+    # クラス番号 => 特異クラスの番号 (0 = クラスメソッドが無い)
+    def singleton_of(class_number)
+      @fixed.read_u16(layout.class_table_addr(class_number))
+    end
+
     # レシーバのクラス。メソッド探索の行を決める
     #
     # **クラスでもオブジェクトでもなければ main の行を見ます。** `3.times` の
@@ -865,7 +897,15 @@ module FaRuby
     # 引くので、いまのプログラムの動きは変わりません。
     #
     # **オブジェクトを入れたら見直すところです** (doc/classes.md の段階 3)。
-    def receiver_class(index) = class_of_reg(index) || CLASS_MAIN
+    # **レシーバがクラスそのものならクラスメソッドの行です。** `Counter.limit`
+    # は `Counter` のインスタンスメソッドではなく、`Counter` の特異クラスに
+    # 入っています。無ければ 0 を返し、呼ぶ側が「そんなメソッドは無い」で
+    # 止めます (0 行目を引いて main のメソッドに当たらないように)。
+    def receiver_class(index)
+      return singleton_of(read_reg(index)) if read_reg_tag(index) == TT_CLASS
+
+      class_of_reg(index) || CLASS_MAIN
+    end
 
     # R[a] = クラス (OP_CLASS / OP_GETCONST)
     #
@@ -927,6 +967,9 @@ module FaRuby
       # **行はレシーバのクラスで決まります。** 呼ぶ側は知らないので実行時
       class_number = receiver_class(index)
       return vm_error(unknown_code) unless class_number
+      # クラスが相手で、そのクラスに `def self.` が無い
+      return vm_error(unknown_code) if class_number == CLASS_SINGLETON_NONE &&
+                                       read_reg_tag(index) == TT_CLASS
 
       irep = @em.read_u16(layout.method_table_addr(class_number, method_id))
       return vm_error(unknown_code) if irep == METHOD_UNDEFINED

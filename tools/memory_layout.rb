@@ -28,6 +28,7 @@
 #                         定数プール            max_pool    × 4
 #                         シンボル表            max_symbols × 4
 #                         文字列定数            max_string_words
+#                         クラス表              max_classes
 #
 # バイトコード・定数プール・シンボル表は **全 irep 分をまとめた領域**です。
 # irep ごとの位置は IREP テーブルに入れ、実行時にそこから引きます。
@@ -667,6 +668,16 @@ module FaRuby
 
     def string_addr(offset) = string_pool_base + offset
 
+    # クラス表 (FM)
+    #
+    # **クラス番号 => その特異クラスの番号**です。`def self.limit` は
+    # `OP_SCLASS` で特異クラスに切り替えてから定義するので、呼ぶ側も
+    # 「このクラスのクラスメソッドはどの行か」を知る必要があります。
+    # ホストがコンパイル時に埋め、VM は読むだけです。0 は「クラス
+    # メソッドが無い」です (クラス番号は 1 から。0 行目は main)。
+    def class_table_base = string_pool_base + max_string_words
+    def class_table_addr(class_number) = class_table_base + class_number
+
     # 固定ブロック先頭からのオフセット
     #
     # 固定領域はインスタンスごとに位置が違い、生成コードは Z9 から求められない
@@ -705,7 +716,7 @@ module FaRuby
     def fixed_content_size
       max_ireps * IREP_TABLE_STRIDE + max_bytecode +
         max_pool * SLOT_WORDS + max_symbols * DEVICE_TABLE_STRIDE +
-        max_string_words
+        max_string_words + max_classes
     end
 
     # 1インスタンスが占有するワード数
@@ -890,7 +901,8 @@ module FaRuby
         ["バイトコード", bytecode_base,     pool_base - 1],
         ["定数プール",   pool_base,         device_table_base - 1],
         ["シンボル表",   device_table_base, string_pool_base - 1],
-        ["文字列定数",   string_pool_base,  string_pool_base + max_string_words - 1],
+        ["文字列定数",   string_pool_base,  class_table_base - 1],
+        ["クラス表",     class_table_base,  class_table_base + max_classes - 1],
       ]
       if fixed_padding.positive?
         list << ["予備 (端数調整)", fixed_origin + fixed_content_size,

@@ -521,4 +521,198 @@ class TestClasses < Minitest::Test
       assert_includes source, "クラス番号", "#{dialect.model}: 見出しに書いていない"
     end
   end
+  # --- クラスメソッド ---
+
+  # **`def self.limit` は特異クラスの行に入ります。** `Counter#limit` と
+  # `Counter.limit` は別のメソッドなので、同じ行には置けません
+  def test_a_class_method_lands_in_the_singleton_row
+    sim, codegen = run_source(<<~SRC)
+      class Counter
+        def self.limit
+          5
+        end
+      end
+    SRC
+
+    number = codegen.class_numbers.fetch("Counter")
+    singleton = codegen.singleton_numbers.fetch(number)
+
+    refute_equal number, singleton, "クラスと同じ行に入っている"
+    assert_equal 1, row(sim, singleton).size, "特異クラスの行に入っていない"
+    assert_empty row(sim, number), "インスタンスメソッドの行に入ってしまっている"
+    assert_empty row(sim, CLASS_MAIN), "main の行に入ってしまっている"
+  end
+
+  def test_a_class_method_runs
+    sim, = run_source(<<~SRC)
+      class Counter
+        def self.limit
+          5
+        end
+      end
+      $DM0 = Counter.limit
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 5, dm0(sim)
+  end
+
+  # `class << self` も同じところに行き着く
+  def test_the_singleton_class_body_defines_the_same_thing
+    sim, = run_source(<<~SRC)
+      class Counter
+        class << self
+          def limit
+            6
+          end
+        end
+      end
+      $DM0 = Counter.limit
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 6, dm0(sim)
+  end
+
+  # 引数も戻り値もふつうのメソッドと同じ
+  def test_a_class_method_takes_arguments
+    sim, = run_source(<<~SRC)
+      class Calc
+        def self.double(n)
+          n * 2
+        end
+      end
+      $DM0 = Calc.double(21)
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 42, dm0(sim)
+  end
+
+  # **クラスメソッドの中では self がクラスです。** だから隣のクラスメソッドを
+  # レシーバ無しで呼べます
+  def test_a_class_method_calls_another_one_on_self
+    sim, = run_source(<<~SRC)
+      class Counter
+        def self.limit
+          5
+        end
+
+        def self.twice
+          limit + limit
+        end
+      end
+      $DM0 = Counter.twice
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 10, dm0(sim)
+  end
+
+  # インスタンスメソッドの中からも呼べる (レシーバはクラス名)
+  def test_an_instance_method_calls_a_class_method
+    sim, = run_source(<<~SRC)
+      class Counter
+        def self.limit
+          5
+        end
+
+        def room
+          Counter.limit - 1
+        end
+      end
+      c = Counter.new
+      $DM0 = c.room
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 4, dm0(sim)
+  end
+
+  # **インスタンスメソッドはクラスから呼べません。** 行が違うため
+  def test_an_instance_method_is_not_reachable_on_the_class
+    sim, = run_source(<<~SRC)
+      class Counter
+        def up
+          1
+        end
+      end
+      $DM0 = Counter.up
+    SRC
+
+    assert_equal VM_ERROR, sim.status, "エラーにならなかった"
+    assert_equal FaRuby::OpcodeTable::UNKNOWN_METHOD_ERROR, error_of(sim),
+                 "「そんなメソッドは無い」ではない"
+  end
+
+  # トップレベルの `def self.` は main の行。`foo` でも `self.foo` でも呼べる
+  def test_a_top_level_class_method_lands_in_the_main_row
+    sim, codegen = run_source(<<~SRC)
+      def self.top_level
+        9
+      end
+      $DM0 = top_level
+    SRC
+
+    assert_equal VM_FINISHED, sim.status, "完了しなかった (error=#{error_of(sim)})"
+    assert_equal 9, dm0(sim)
+    assert_equal 1, row(sim, CLASS_MAIN).size
+    assert_empty codegen.singleton_numbers, "main に特異クラスの行を起こしている"
+  end
+
+  # クラス表 (固定領域) がクラス番号から特異クラスの行を指す
+  def test_the_class_table_points_at_the_singleton_row
+    codegen = FaRuby::PlcCodegen.new(compile(<<~SRC))
+      class Counter
+        def self.limit
+          5
+        end
+      end
+      class Other
+        def up
+          1
+        end
+      end
+    SRC
+    image = codegen.fixed_image
+    counter = codegen.class_numbers.fetch("Counter")
+    other = codegen.class_numbers.fetch("Other")
+
+    assert_equal codegen.singleton_numbers.fetch(counter),
+                 image[layout.class_table_addr(counter)]
+    assert_equal CLASS_SINGLETON_NONE, image[layout.class_table_addr(other)],
+                 "クラスメソッドが無いクラスに行を起こしている"
+    assert_equal CLASS_SINGLETON_NONE, image[layout.class_table_addr(CLASS_MAIN)]
+  end
+
+  # **特異クラスも枠を使います。** クラスと同じ通し番号から取るため
+  def test_singleton_rows_count_toward_the_class_limit
+    bodies = (1...layout.max_classes).map { |i|
+      "class C#{i}\n  def self.v\n    #{i}\n  end\nend\n"
+    }.join
+    irep = compile(bodies)
+
+    error = assert_raises(FaRuby::CodegenError) do
+      FaRuby::PlcCodegen.new(irep).validate!
+    end
+
+    assert_includes error.message, "クラスの数"
+  end
+
+  # **クラスメソッドの中では `@n` に置き場所がありません** (self がクラス)
+  def test_instance_variables_in_a_class_method_stop_before_transfer
+    irep = compile(<<~SRC)
+      class Counter
+        def self.remember
+          @n = 1
+        end
+      end
+    SRC
+
+    error = assert_raises(FaRuby::CodegenError) do
+      FaRuby::PlcCodegen.new(irep).validate!
+    end
+
+    assert_includes error.message, "@n"
+  end
 end

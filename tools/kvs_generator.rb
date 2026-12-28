@@ -1198,6 +1198,18 @@ module FaRuby
       line "#{pc} = 0"
     end
 
+    # R[a] = self (OP_LOADSELF)
+    #
+    # **self は R[0] です。** トップレベルでは main、クラス本体ではその
+    # クラス、メソッドの中ではレシーバになります。
+    def load_self(name)
+      note "self は R[0]。クラス本体ではそのクラス"
+      self_slot = devices.reg_slot([:reg_self, name], "0", z: Z_VALUE)
+      dest = reg_slot(name)
+      line "#{dest.value} = #{self_slot.value}"
+      line "#{dest.tag} = #{self_slot.tag}"
+    end
+
     # R[a] = self (OP_TCLASS)
     #
     # **クラス本体ではそのクラスになります。** OP_EXEC が窓をずらしているので
@@ -1208,6 +1220,39 @@ module FaRuby
       dest = reg_slot(name)
       line "#{dest.value} = #{self_slot.value}"
       line "#{dest.tag} = #{self_slot.tag}"
+    end
+
+    # R[a] = R[a] の特異クラス (OP_SCLASS)
+    #
+    # **`def self.limit` と `class << self` がこれを出します。** 特異クラスは
+    # ホストが番号を振ってクラス表に入れてあるので、読んで置き換えるだけです。
+    # この後の `OP_DEF` はその行に入り、`Counter.limit` も同じ行を引きます。
+    #
+    # **トップレベルの `def self.` は main の行です。** self が
+    # `TT_OBJECT` の 0 で届くので、ふつうの `def` と同じ 0 行目に入れます。
+    def singleton_class_of(name, error_code)
+      slot = reg_slot(name)
+      dest = slot
+      if_else_block("#{slot.tag} = #{TT_CLASS}") do
+        note "クラス表 (クラス番号 => 特異クラスの番号)"
+        line "Z3 = #{fixed_offset(layout.class_table_base)} + #{slot.word(0)}"
+        line "Z5 = #{fixed_at(3)}   ' 特異クラスの番号"
+        if_("Z5 = #{CLASS_SINGLETON_NONE}") do
+          note "このクラスに def self. が無い"
+          vm_error(error_code)
+        end
+        line "#{dest.value} = Z5"
+        line "#{dest.tag} = #{TT_CLASS}"
+      end
+      if_else_block("#{slot.tag} = #{TT_OBJECT}") do
+        note "main だけ。ふつうのオブジェクトは特異メソッドを持てない"
+        if_("#{slot.word(0)} <> 0") { vm_error(error_code) }
+        line "#{dest.value} = #{CLASS_MAIN}"
+        line "#{dest.tag} = #{TT_CLASS}"
+      end
+      vm_error(error_code)
+      end_block
+      end_block
     end
 
     # メソッド表に symbols[b] = R[a+1] を登録する (OP_DEF)
@@ -1258,7 +1303,7 @@ module FaRuby
         note "組み込みでもユーザー定義でもない"
         vm_error(unknown_code)
       end
-      class_row_into(7, name)
+      class_row_into(7, name, singleton: true, unknown_code: unknown_code)
       line "Z3 = Z7 + Z6 + #{layout.offset_of(layout.method_table_base)} + Z#{Z_INSTANCE}"
       line "Z5 = #{word_at(3)}   ' 本体の irep 番号"
       if_("Z5 = #{METHOD_UNDEFINED}") do
@@ -3418,11 +3463,23 @@ end
 # 見ます。`3.times` のブロックの中では R[0] がレシーバ (整数) になって
 # self が残らないため、`OP_SSEND` のレシーバが整数で届きます。
 # 1 本の表だったころと同じ行なので、いまのプログラムの動きは変わりません。
-    def class_row_into(z, name)
+    def class_row_into(z, name, singleton: false, unknown_code: nil)
       slot = reg_slot(name)
       note "探索の行。レシーバのクラス (main は 0 行目)"
       line "Z#{z} = 0"
-      if_("#{slot.tag} = #{TT_CLASS}") { line "Z#{z} = #{slot.word(0)}" }
+      if_("#{slot.tag} = #{TT_CLASS}") do
+        if singleton
+          note "レシーバがクラスそのもの。クラスメソッドの行を引く"
+          line "Z3 = #{fixed_offset(layout.class_table_base)} + #{slot.word(0)}"
+          line "Z#{z} = #{fixed_at(3)}"
+          if_("Z#{z} = #{CLASS_SINGLETON_NONE}") do
+            note "このクラスに def self. が無い"
+            vm_error(unknown_code)
+          end
+        else
+          line "Z#{z} = #{slot.word(0)}"
+        end
+      end
       if_("#{slot.tag} = #{TT_OBJECT}") do
         note "オブジェクトは見出しのクラス番号。値は スロット + 1 (0 は main)"
         if_("#{slot.word(0)} <> 0") do

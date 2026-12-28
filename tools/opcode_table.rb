@@ -277,8 +277,12 @@ module FaRuby
 
       # トップレベルの self は main。オブジェクトは未実装だが、
       # 真偽判定では真になる必要があるためタグだけ付けておく
-      defs << OpcodeDef.new(0x12, "R[a] = self (main)") do |vm|
-        vm.set_reg_special(:a, VmConstants::TT_OBJECT)
+      # **self は R[0] です。** トップレベルでは main ですが、クラス本体では
+      # そのクラス、メソッドの中ではレシーバです。`def self.limit` が
+      # `OP_LOADSELF` + `OP_SCLASS` で来るので、ここを main で固定すると
+      # クラスメソッドがトップレベルに定義されてしまいます (実機で確認)。
+      defs << OpcodeDef.new(0x12, "R[a] = self (R[0])") do |vm|
+        vm.load_self(:a)
       end
 
       defs << OpcodeDef.new(0x13, "R[a] = true") do |vm|
@@ -434,6 +438,15 @@ module FaRuby
 
       defs << OpcodeDef.new(0x63, "R[a] = 定義先クラス (self。トップレベルは main)") do |vm|
         vm.target_class(:a)
+      end
+
+      # クラスメソッド (`def self.limit` / `class << self`)
+      #
+      # **特異クラスはホストが番号を振ってあります。** 実行時に作らないので、
+      # クラス表を 1 回引いて置き換えるだけ。この後の `OP_DEF` は特異クラスの
+      # 行に入り、`Counter.limit` はその行を引く。
+      defs << OpcodeDef.new(0x62, "R[a] = R[a] の特異クラス (クラスメソッドの定義先)") do |vm|
+        vm.singleton_class_of(:a, UNKNOWN_METHOD_ERROR)
       end
 
       defs << OpcodeDef.new(0x58, "R[a] = 子 irep b への参照") do |vm|

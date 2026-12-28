@@ -242,6 +242,14 @@ module FaRuby
     # `class Foo` が 1 から順に付きます。
     CLASS_MAIN = 0
 
+    # クラス表の「特異クラスが無い」印
+    #
+    # **クラス番号は 1 から振ります** (0 行目は main) ので、0 を印に使えます。
+    # `Counter.limit` のレシーバはクラスなので、呼ぶ側は表を 1 回引いて
+    # クラスメソッドの行を得ます。0 ならそのクラスに `def self.` が無い、
+    # つまり「そんなメソッドは無い」です。
+    CLASS_SINGLETON_NONE = 0
+
     # --- faRuby の設定定数 ---
     #
     # `FARUBY_STR_FILL = 0x20` のように書くと OP_SETCONST になります。

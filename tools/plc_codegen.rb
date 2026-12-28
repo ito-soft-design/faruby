@@ -85,8 +85,11 @@ module FaRuby
       # メソッド表は ID で引くため、名前の数だけ枠が要る。溢れると表の外を
       # 読み書きしてしまうので、転送する前にここで止める
       check_limit("名前の数", method_ids.size, layout.max_methods)
-      # 0 行目はトップレベル (`main`) なので、クラスは max_classes - 1 まで
-      check_limit("クラスの数", class_numbers.size + 1, layout.max_classes)
+      # 0 行目はトップレベル (`main`)。クラスメソッドを持つクラスは
+      # 特異クラスの行も使うので、そのぶんも数えます
+      check_limit("クラスの数", class_numbers.size + singleton_numbers.size + 1,
+                  layout.max_classes)
+      check_ivars_in_class_methods
       check_limit("文字列定数のワード数", string_constant_words, layout.max_string_words)
       # 汎用グローバル変数 (`$foo` と `@foo`) の枠。**溢れると配列プールに重なり、
       # 配列を壊しながら動きます。** 他の領域と同じく転送する前に止めます
@@ -264,6 +267,30 @@ OP_RETURN_CODE =
       }.compact
     end
 
+    # クラスメソッドの中のインスタンス変数を断る
+    #
+    # **クラスメソッドの中では self がクラスです。** `@n` は「クラスの
+    # インスタンス変数」になりますが、faRuby の `@n` はオブジェクトの
+    # スロットを引くので置き場所がありません。黙って main の変数を
+    # 読み書きしてしまうため、転送する前に止めます。
+    def check_ivars_in_class_methods
+      bad = irep_entries.each_with_index.flat_map { |entry, index|
+        next [] unless singleton_class_numbers.include?(class_of_irep[index])
+
+        Disassembler.new(entry[:irep]).disassemble.filter_map do |inst|
+          next unless IVAR_OPCODES.include?(inst[:name])
+
+          entry[:irep].symbols[inst[:operands][1].to_i]
+        end
+      }.compact.uniq
+      return if bad.empty?
+
+      raise CodegenError,
+            "クラスメソッドの中では #{bad.map { |n| "@#{n}" }.join(' ')} を使えません。" \
+            "**self がクラスなので、置き場所がありません。** " \
+            "クラスの外に出すか、インスタンスメソッドにしてください"
+    end
+
     # 呼んでいるのに `def` がどこにも無いメソッド
     #
     # **実行すれば必ずエラー 3 になります。** メソッド表の枠は名前ごとに
@@ -405,28 +432,66 @@ OP_RETURN_CODE =
     def class_of_irep
       @class_of_irep ||= begin
         owner = { 0 => CLASS_MAIN }
+        @singleton_numbers = {}
         irep_entries.each_with_index do |entry, index|
           in_register = {}
+          procs = {}
           Disassembler.new(entry[:irep]).disassemble.each do |inst|
             a, b = inst[:operands]
             case inst[:name]
             when :OP_CLASS, :OP_GETCONST
               name = entry[:irep].symbols[b.to_i]
               in_register[a] = class_numbers[name] if name
+            when :OP_LOADSELF, :OP_TCLASS
+              # self。クラス本体ではそのクラス、トップレベルでは main
+              in_register[a] = owner[index] if owner.key?(index)
+            when :OP_SCLASS
+              # **特異クラス。`def self.` と `class << self` がここを通ります。**
+              # クラスメソッドは別の行に入るので、番号を 1 つ起こします
+              in_register[a] = singleton_number_for(in_register[a] || CLASS_MAIN)
             when :OP_EXEC
-              # クラス本体。**その中の def はこのクラスのもの**
+              # クラス本体 (`class << self` の中身もここ)
               body = entry[:first_child] + b.to_i
               owner[body] = in_register[a] if in_register[a]
             when :OP_METHOD
               # メソッドの本体は、それを定義している irep と同じクラス
               child = entry[:first_child] + b.to_i
+              procs[a] = child
               owner[child] = owner[index] if owner.key?(index)
+            when :OP_DEF
+              # **定義先は R[a]。** 特異クラスなら本体もそのクラスのものです
+              child = procs[a.to_i + 1]
+              owner[child] = in_register[a] if child && in_register[a]
             end
           end
         end
         owner
       end
     end
+
+    # クラス番号 => 特異クラスの番号
+    #
+    # **クラスメソッドはメソッド表の別の行に入れます。** `Counter#limit` と
+    # `Counter.limit` は別のメソッドなので、同じ行には置けません。番号は
+    # クラスと同じ通し番号から取るので、`max_classes` を分け合います。
+    def singleton_numbers
+      class_of_irep   # 走査のときに振る
+      @singleton_numbers
+    end
+
+    # クラス番号に特異クラスの番号を 1 つ起こす (main は 0 行目のまま)
+    #
+    # **main の特異クラスは main です。** トップレベルの `def self.foo` は
+    # `def foo` と同じ 0 行目に入り、`foo` でも `self.foo` でも呼べます。
+    def singleton_number_for(class_number)
+      return CLASS_MAIN if class_number == CLASS_MAIN
+
+      @singleton_numbers[class_number] ||=
+        class_numbers.size + @singleton_numbers.size + 1
+    end
+
+    # クラスメソッドの本体 (そこでは self がクラス)
+    def singleton_class_numbers = singleton_numbers.values
 
     # クラス番号 => そのクラスのインスタンス変数の名前 => 何番目か
     #
@@ -591,6 +656,12 @@ OP_RETURN_CODE =
 
       # 文字列定数 (2 バイト 1 ワード、先の文字が上位)
       string_image.each { |addr, word| image[addr] = word }
+
+      # クラス表 (クラス番号 => 特異クラスの番号。0 = クラスメソッドが無い)
+      layout.max_classes.times do |number|
+        image[layout.class_table_addr(number)] =
+          singleton_numbers.fetch(number, CLASS_SINGLETON_NONE)
+      end
 
       # シンボル表
       device_mappings.each do |m|

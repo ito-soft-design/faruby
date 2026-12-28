@@ -27,6 +27,10 @@ class TestTypes < Minitest::Test
     em.write_u16(layout.status_addr, VM_RUNNING)
     em.write_u16(layout.bytecode_len_addr, bytes.size)
     em.write_u16(layout.nregs_addr, nregs)
+    # **R[0] はトップレベルの self (main)。** 転送のときに入る値で、
+    # `OP_LOADSELF` は R[0] を写すのでここが空だとタグも空になります
+    em.write_u16(layout.reg_type_addr(0), TT_OBJECT)
+    em.write_s32(layout.reg_addr(0), TT_CANONICAL_VALUE.fetch(TT_OBJECT))
     # バイトコードは固定領域 (FM) にある
     bytes.each_with_index { |b, i| @sim.fixed.write_u16(layout.bytecode_addr(i), b) }
     @sim.run
@@ -59,7 +63,7 @@ class TestTypes < Minitest::Test
       [0x11, 0x01] => [TT_NIL, 0],      # OP_LOADNIL
       [0x13, 0x01] => [TT_TRUE, 1],     # OP_LOADTRUE
       [0x14, 0x01] => [TT_FALSE, 0],    # OP_LOADFALSE
-      [0x12, 0x01] => [TT_OBJECT, 0],   # OP_LOADSELF (main)
+      [0x12, 0x01] => [TT_OBJECT, 0],   # OP_LOADSELF (R[0] = main)
       [0x06, 0x01] => [TT_INTEGER, 0],  # OP_LOADI_0
       [0x0B, 0x01] => [TT_INTEGER, 5],  # OP_LOADI_5
       [0x05, 0x01] => [TT_INTEGER, -1], # OP_LOADI__1

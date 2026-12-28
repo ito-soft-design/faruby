@@ -22,14 +22,16 @@ IF EM54:Z9 <= 28 THEN
   FOR EM20:Z9 := 1 TO 1 DO
 
     IF EM6:Z9 = 18 THEN
-      // OP_LOADSELF (B): R[a] = self (main)
+      // OP_LOADSELF (B): R[a] = self (R[0])
       Z1 := EM0:Z9 + EM33:Z9;
       EM7:Z9 := ZF98304:Z1;
       EM0:Z9 := EM0:Z9 + 1;
       EM72:Z9 := 0;
+      // self は R[0]。クラス本体ではそのクラス
+      Z3 := 0 + EM32:Z9 + Z9;
       Z1 := EM7:Z9 * 4 + EM32:Z9 + Z9;
-      EM1.L:Z1 := 0;
-      EM0:Z1 := 10;
+      EM1.L:Z1 := EM1.L:Z3;
+      EM0:Z1 := EM0:Z3;
 
     ELSIF EM6:Z9 = 19 THEN
       // OP_LOADT (B): R[a] = true
