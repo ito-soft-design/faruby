@@ -51,7 +51,11 @@ task :console do
   # 気づけません (`rake console CONNECTION=iQ_R` で実際にやりました)
   name = ENV["CONNECTION"]
   option = name ? " --connection #{name}" : ""
-  system("cmd /c chcp 65001 >nul && ruby tools/console.rb#{option}")
+  if Gem.win_platform?
+    system("cmd /c chcp 65001 >nul && ruby tools/console.rb#{option}")
+  else
+    system("ruby tools/console.rb#{option}")
+  end
 end
 
 desc "Regenerate the VM scripts for every model from tools/opcode_table.rb"
