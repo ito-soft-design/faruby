@@ -227,7 +227,7 @@ R[2]-R[7] を読みます。
 | 0x3D | 61 | OP_ADDI | BB | R[a] = R[a] + int(b) |
 | 0x3E | 62 | OP_SUB | B | R[a] = R[a] - R[a+1] |
 | 0x3F | 63 | OP_SUBI | BB | R[a] = R[a] - int(b) |
-| 0x40 | 64 | OP_MUL | B | R[a] = R[a] * R[a+1] |
+| 0x40 | 64 | OP_MUL | B | R[a] = R[a] * R[a+1] (**文字列なら繰り返し**) |
 | 0x41 | 65 | OP_DIV | B | R[a] = R[a] / R[a+1] |
 | 0x52 | 82 | OP_STRCAT | B | R[a] = R[a] + R[a+1] (文字列を継ぎ足す) |
 

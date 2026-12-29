@@ -1225,7 +1225,7 @@ rake bench
 - ブロック (`times` / `upto` / `each` / `any?` / `all?` / `none?`、入れ子・`break`)
 - 配列 (リテラル・`Array.new`・添字・`length` / `size` / `<<` / `push` / `each` / `any?` / `all?` / `none?`)
 - ハッシュ (リテラル・`Hash.new`・添字・`length` / `key?` / `keys` / `values` / `each` / `any?` / `all?` / `none?`)
-- 文字列 (リテラル・デバイスとの読み書き・`==` / `+` / 式展開・
+- 文字列 (リテラル・デバイスとの読み書き・`==` / `+` / `*` / 式展開・
   `length` / `empty?` / `<<` / `[]`)
 - `if` / `while` による分岐と繰り返し
 - `nil` / `true` / `false` と整数の区別 (`if 0` は Ruby と同じく真)

@@ -110,6 +110,39 @@ module FaRuby
       set_reg_arith(name, :add)
     end
 
+    # R[a] = R[a] * R[a+1]。**文字列なら繰り返し**
+    #
+    # 判定は生成コードと同じく整数どうしの枝の中で行う
+    def set_reg_mul(name, type_code, heap_code)
+      index = operand(name)
+      unless float_operand?(index) || float_operand?(index + 1)
+        if read_reg_tag(index) == TT_STRING
+          return repeat_new_string(index, type_code, heap_code)
+        end
+      end
+
+      set_reg_arith(name, :mul)
+    end
+
+    # `"ab" * 3`。元を回数のぶん継ぎ足した新しいスロットを作る
+    def repeat_new_string(index, type_code, heap_code)
+      return vm_error(type_code) unless read_reg_tag(index + 1) == TT_INTEGER
+
+      count = read_reg(index + 1)
+      return vm_error(type_code) if count.negative?
+      return vm_error(heap_code) if count > layout.max_string_bytes
+
+      bytes = string_bytes(read_reg(index)) * count
+      return vm_error(heap_code) if bytes.bytesize > layout.max_string_bytes
+
+      slot = allocate_slot
+      return vm_error(heap_code) unless slot
+
+      write_string_slot(slot, bytes)
+      write_slot(index, TT_STRING, slot)
+      commit_slot(slot)
+    end
+
     # Class#new。オブジェクトを確保して initialize を呼ぶ
     #
     # **レシーバはクラスです** (`TT_CLASS`)。プールのスロットを 1 つ取り、
