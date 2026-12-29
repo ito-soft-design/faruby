@@ -436,6 +436,68 @@ module FaRuby
       end
     end
 
+    # R[a] = R[a] * R[a+1]。**文字列なら繰り返し**
+    #
+    # mruby は型にかかわらず `OP_MUL` を出します。判定は `OP_ADD` の継ぎ足しと
+    # 同じく整数どうしの枝の中で行います (実数が絡めば数値の掛け算です)。
+    def set_reg_mul(name, type_code, heap_code)
+      dest = reg_slot(name)
+      rhs = reg_next_slot(name)
+
+      numeric_dispatch(dest, rhs, rhs_tag: rhs.tag) do |kind, l, r|
+        if kind == :float
+          line "#{dest.float} = #{binop(:mul, l, r)}"
+          line "#{dest.tag} = #{TT_FLOAT}"
+        else
+          if_else_block("#{dest.tag} = #{TT_STRING}") do
+            repeat_string(dest, rhs, type_code, heap_code)
+          end
+          line "#{dest.value} = #{binop(:mul, l, r)}"
+          line "#{dest.tag} = #{TT_INTEGER}"
+          end_block
+        end
+      end
+    end
+
+    # R[a] = R[a] * R[a+1] の文字列版 (`"ab" * 3`)
+    #
+    # **元を繰り返し継ぎ足します。** 継ぎ足しそのものは `+` と同じヘルパーで、
+    # 回数のぶん回すだけです。空文字列や 0 回も通ります (Ruby と同じ)。
+    def repeat_string(dest, rhs, type_code, heap_code)
+      if_("#{rhs.tag} <> #{TT_INTEGER}") do
+        note "繰り返す回数は整数だけ"
+        vm_error(type_code)
+      end
+      if_("#{rhs.value} < 0") do
+        note "負の回数。Ruby は ArgumentError"
+        vm_error(type_code)
+      end
+      if_("#{rhs.value} > #{layout.max_string_bytes}") do
+        note "1 スロットに収まらない回数"
+        vm_error(heap_code)
+      end
+      alloc_check(heap_code)
+      line "#{str_count} = #{rhs.value}   ' 繰り返す回数"
+      string_header_into(4, dest.value)
+      line "#{scratch32_b} = #{word_at(4, MemoryLayout::ARRAY_LENGTH)}   ' 元のバイト数"
+      note "1 スロットに収まること"
+      line "Z6 = #{scratch32_b} * #{str_count}"
+      if_("Z6 > #{layout.max_string_bytes}") { vm_error(heap_code) }
+
+      alloc_header_into(3)
+      line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = 0"
+      line "#{scratch32} = 0   ' 新しいスロットは空から始める"
+      if_("#{str_count} > 0") do
+        note "回数のぶん継ぎ足す。**元も先も Z4 / Z3 のまま変わりません**"
+        line "FOR #{str_index} = 1 TO #{str_count}"
+        indent
+        append_string_bytes
+        dedent
+        line "NEXT"
+      end
+      alloc_commit(dest, TT_STRING)
+    end
+
     # R[a] = R[a] <op> R[a+1] / R[a] <op> 即値
     def set_reg_arith(name, op, immediate: nil)
       dest = reg_slot(name)

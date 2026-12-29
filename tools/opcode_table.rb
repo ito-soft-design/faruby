@@ -546,10 +546,14 @@ module FaRuby
         vm.concat_string(:a, METHOD_TYPE_ERROR, HEAP_ERROR)
       end
 
-      { 0x3E => :sub, 0x40 => :mul }.each do |code, op|
-        defs << OpcodeDef.new(code, "R[a] = R[a] #{OPERATOR_TEXT[op]} R[a+1]") do |vm|
-          vm.set_reg_arith(:a, op)
-        end
+      defs << OpcodeDef.new(0x3E, "R[a] = R[a] #{OPERATOR_TEXT[:sub]} R[a+1]") do |vm|
+        vm.set_reg_arith(:a, :sub)
+      end
+
+      # **文字列の `*` もここです** (`"ab" * 3`)。mruby は型にかかわらず
+      # `OP_MUL` を出すので、`OP_ADD` の継ぎ足しと同じく中で型を見ます。
+      defs << OpcodeDef.new(0x40, "R[a] = R[a] #{OPERATOR_TEXT[:mul]} R[a+1] (文字列なら繰り返し)") do |vm|
+        vm.set_reg_mul(:a, METHOD_TYPE_ERROR, HEAP_ERROR)
       end
 
       # 即値算術: R[a] = R[a] <op> b (b は常に整数)

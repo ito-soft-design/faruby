@@ -856,6 +856,72 @@ class TestStrings < Minitest::Test
     assert_includes branch, "#{SYMBOL_KIND_CLASS}", "クラス名の種別を見ていない"
   end
 
+  # === 繰り返し (OP_MUL) ===
+  #
+  # **mruby は型にかかわらず `OP_MUL` を出します。** 整数の掛け算と同じ命令で、
+  # 中でレシーバの型を見て分かれます (`OP_ADD` の継ぎ足しと同じ形)。
+
+  def test_a_string_times_a_number_repeats_it
+    sim = run_source(%($DM0T6 = "ab" * 3\n))
+    assert_finished sim
+
+    assert_equal [0x6162, 0x6162, 0x6162], words(sim, 0, 3)
+  end
+
+  def test_repeating_works_with_variables
+    sim = run_source(%(s = "-"\nn = 4\n$DM0T4 = s * n\n))
+    assert_finished sim
+
+    assert_equal [0x2D2D, 0x2D2D], words(sim, 0, 2)
+  end
+
+  # 0 回は空文字列 (Ruby と同じ)
+  def test_repeating_zero_times_is_empty
+    assert_result 0, %($DM0 = ("ab" * 0).length\n)
+  end
+
+  def test_repeating_once_copies_the_string
+    assert_result 2, %($DM0 = ("ab" * 1).length\n)
+  end
+
+  # **新しいスロットを取ります。** 元は変わりません
+  def test_repeating_leaves_the_original_alone
+    sim = run_source(%(s = "ab"\nt = s * 2\n$DM0 = s.length\n$DM1 = t.length\n))
+    assert_finished sim
+
+    assert_equal [2, 4], words(sim, 0, 2)
+  end
+
+  # 1 スロット (96 バイト) に収まらない回数は止める
+  def test_too_many_repeats_stops
+    sim = run_source(%($DM0T8 = "abcdefgh" * 20\n))
+
+    assert_equal VM_ERROR, status(sim)
+    assert_equal FaRuby::OpcodeTable::HEAP_ERROR, error(sim)
+  end
+
+  # 負の回数は Ruby だと ArgumentError。ここでは型エラーで止める
+  def test_a_negative_count_stops
+    sim = run_source(%($DM0T2 = "ab" * -1\n))
+
+    assert_equal VM_ERROR, status(sim)
+    assert_equal FaRuby::OpcodeTable::METHOD_TYPE_ERROR, error(sim)
+  end
+
+  # 整数と実数の掛け算は今までどおり
+  def test_numbers_still_multiply
+    assert_result 42, %($DM0 = 6 * 7\n)
+    assert_result 6, %(x = 2.5\n$DM0 = (x * 2.4).round\n)
+  end
+
+  # 生成コードにも枝があること (実機でしか通らない経路)
+  def test_the_generated_code_repeats_strings
+    source = FaRuby::KvsGenerator.new.source
+
+    assert_includes source, "繰り返す回数", "回数の検査が無い"
+    assert_includes source, "新しいスロットは空から始める", "空から継ぎ足していない"
+  end
+
   private
 
   # スロットのバイト列
