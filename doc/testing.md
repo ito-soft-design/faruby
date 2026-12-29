@@ -153,6 +153,57 @@ faruby> dev DM1030       # 1 になる
 **`$FARUBY_TICKS` は 0 に戻りません。** EM / D に残る値から続けて数えます
 (同じ確認で分かりました)。止めている間も進みます。
 
+## push が 401 で弾かれるとき (2026-12-29)
+
+**github.com の資格情報ヘルパーを `gh` に充てていると、push だけが 401 で
+弾かれることがあります。** 読み取り (fetch / ls-remote) は通るのに push だけ
+落ちる、という形です。
+
+```
+error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401
+send-pack: unexpected disconnect while reading sideband packet
+```
+
+**観測したことだけ並べます。**
+
+| 試したこと | 結果 |
+|---|---|
+| `git ls-remote` / `git fetch` | 通る |
+| `curl -u <user>:<token> ".../info/refs?service=git-receive-pack"` | **200** (トークンは push できる) |
+| `git push` (ヘルパーは gh) | **401**。ヘルパーを明示しても同じ |
+| `git push` (同じトークンを固定して渡す) | 通る |
+| `git push` (GCM に戻す) | 通る |
+
+**原因は「push の途中でトークンが入れ替わること」と見ています。** `gh` の
+トークンは 8 時間ほどで期限が切れ、gh が自動で入れ替えます。最初の要求で得た
+ものが POST の時点で無効になれば、上の並びと辻褄が合います。**確かめたわけ
+ではありません** — 固定トークンと GCM で通ったところまでが事実です。
+
+gh 自身も「この git ではトークンをキャッシュ不可と印せない」と警告します。
+**ただし PATH の git は 2.52 で、gh が求める 2.46 以降を満たしています**
+(GitHub Desktop 同梱の git は PATH に入っていませんでした)。警告が出る理由は
+追っていません。
+
+**手当ては資格情報マネージャー (GCM) に戻すことです。**
+
+```
+git config --global --unset-all credential."https://github.com".helper
+```
+
+これで `credential.helper=manager` (システム設定) が効き、ブラウザで入れた
+資格情報が使われます。**`gh` の認証は消えません** — issue と PR の操作は
+今までどおりです。戻したいときは `gh auth setup-git`。
+
+**切り分けの手順**を残しておきます。トークン自体が悪いのか、git が別のものを
+送っているのかで直し方が違います。
+
+| 見るもの | 読み方 |
+|---|---|
+| `gh api repos/<owner>/<repo> --jq .permissions` | `push: true` ならトークンの権限は足りている |
+| `curl -u <user>:<token> ".../info/refs?service=git-receive-pack"` | **200 なら push もできるトークン**。ここが通って `git push` が 401 なら、git が別のものを送っている |
+| `git config --get-urlmatch credential https://github.com` | 実際に使われるヘルパー |
+| `git config --list --show-origin \| grep extraheader` | 古いトークンが設定に焼かれていないか |
+
 ## 数えている値
 
 | 機種 | 一致した値 | 走った本数 | クラス |
