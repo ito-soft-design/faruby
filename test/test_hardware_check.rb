@@ -81,6 +81,27 @@ class TestHardwareCheck < Minitest::Test
     assert_empty bad
   end
 
+  # 期待値を拾えない書き方を見つける
+  #
+  # **見出しが `期待値:` でないと 1 つも拾いません。** 書いたつもりで「0 値」の
+  # まま通ってしまい、気づけません (`test_25_strings` の 15 値が長いあいだ検査
+  # されていませんでした)。値を 1 行 1 つで書くことも併せて要ります。
+  #
+  # **検査しないプログラムは目印を書きます。** レジスタやローカル変数を見る
+  # もの (`test_10` / `test_11`) と、終わらないもの (`test_39`) です。
+  NO_CHECK_MARK = "rake hw では値を検査しません"
+
+  def test_every_program_has_expectations_or_says_it_has_none
+    bad = hardware_programs.reject do |path|
+      source = File.read(path, encoding: "utf-8")
+      Check.expectations(source).any? || source.include?(NO_CHECK_MARK)
+    end
+
+    assert_empty bad.map { |p| File.basename(p) },
+                 "期待値が 0 値です。見出しを `# 期待値:` にして 1 行 1 値で " \
+                 "書くか、検査しないなら「#{NO_CHECK_MARK}」と書いてください"
+  end
+
   # === 割り付け表 ===
 
   # `# devices:` 行の書き間違いと、表の中の誤りをここで見つける
