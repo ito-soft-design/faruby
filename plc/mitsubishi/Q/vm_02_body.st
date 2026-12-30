@@ -2257,9 +2257,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
               VMERROR := 4;
               EXIT;
             END_IF;
-          ELSE
+          ELSIF Z5 <= 31 THEN
             (* 配列・ハッシュ (タグ 8-9) *)
             IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
+              VMSTATUS := 3;
+              VMERROR := 4;
+              EXIT;
+            END_IF;
+          ELSE
+            (* 文字列 (タグ 7) *)
+            IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <> 7 THEN
               VMSTATUS := 3;
               VMERROR := 4;
               EXIT;
@@ -4369,9 +4376,16 @@ FOR VMLOOPCOUNTER := 1 TO VMSTEPSPERCYCLE DO
             VMERROR := 4;
             EXIT;
           END_IF;
-        ELSE
+        ELSIF Z5 <= 31 THEN
           (* 配列・ハッシュ (タグ 8-9) *)
           IF (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG < 8) OR (VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG > 9) THEN
+            VMSTATUS := 3;
+            VMERROR := 4;
+            EXIT;
+          END_IF;
+        ELSE
+          (* 文字列 (タグ 7) *)
+          IF VMSLOT[VMREGSLOT + VMOPERANDA].SLTAG <> 7 THEN
             VMSTATUS := 3;
             VMERROR := 4;
             EXIT;

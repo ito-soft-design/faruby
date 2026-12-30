@@ -143,6 +143,35 @@ module FaRuby
       commit_slot(slot)
     end
 
+    # R[a] = R[a].sub(R[a+1], R[a+2])。**最初の 1 か所だけ**を置き換える
+    #
+    # 正規表現は扱わない。引数は文字列 2 つ。**新しいスロットを取る**ので
+    # 元は変わらない。見つからなければ元の写しを返す。
+    def sub_new_string(index, type_code, heap_code)
+      return vm_error(type_code) unless read_reg_tag(index + 1) == TT_STRING
+      return vm_error(type_code) unless read_reg_tag(index + 2) == TT_STRING
+
+      source = string_bytes(read_reg(index))
+      pattern = string_bytes(read_reg(index + 1))
+      found = first_match_at_char_head(source, pattern)
+      bytes = if found
+                source.byteslice(0, found) +
+                  string_bytes(read_reg(index + 2)) +
+                  source.byteslice(found + pattern.bytesize,
+                                   source.bytesize - found - pattern.bytesize)
+              else
+                source
+              end
+      return vm_error(heap_code) if bytes.bytesize > layout.max_string_bytes
+
+      slot = allocate_slot
+      return vm_error(heap_code) unless slot
+
+      write_string_slot(slot, bytes)
+      write_slot(index, TT_STRING, slot)
+      commit_slot(slot)
+    end
+
     # Class#new。オブジェクトを確保して initialize を呼ぶ
     #
     # **レシーバはクラスです** (`TT_CLASS`)。プールのスロットを 1 つ取り、
@@ -742,13 +771,26 @@ module FaRuby
     def scan_string_characters(slot, target)
       bytes = string_bytes(slot)
       limit = bytes.bytesize
-      encoding = @em.read_u16(layout.str_encoding_addr)
       count = 0
-      skip = false
       found = limit
       found_end = limit
 
-      limit.times do |i|
+      each_char_head(bytes) do |i|
+        if target
+          found = i if count == target
+          found_end = i if count == target + 1
+        end
+        count += 1
+      end
+      [count, found, found_end]
+    end
+
+    # 文字の先頭になるバイト位置を順に返す (生成コードの char_head_flag と同じ規則)
+    def each_char_head(bytes)
+      encoding = @em.read_u16(layout.str_encoding_addr)
+      skip = false
+
+      bytes.bytesize.times do |i|
         byte = bytes.getbyte(i)
         start = true
         case encoding
@@ -762,15 +804,23 @@ module FaRuby
             skip = true   # 先導バイト
           end
         end
-        next unless start
-
-        if target
-          found = i if count == target
-          found_end = i if count == target + 1
-        end
-        count += 1
+        yield i if start
       end
-      [count, found, found_end]
+    end
+
+    # 探す文字列が最初に現れる位置。無ければ nil
+    #
+    # **文字の先頭でだけ突き合わせる。** Shift_JIS は自己同期しないので、
+    # 素のバイト照合だと全角の 2 バイトめに当たってしまう。
+    def first_match_at_char_head(source, pattern)
+      return 0 if pattern.empty?
+
+      last = source.bytesize - pattern.bytesize
+      each_char_head(source) do |i|
+        next if i > last
+        return i if source.byteslice(i, pattern.bytesize) == pattern
+      end
+      nil
     end
 
     # R[a] = R[a][R[a+1]] (文字列)。Ruby と同じく 1 文字の文字列を返す
@@ -1838,6 +1888,7 @@ module FaRuby
       when METHOD_KEYS   then send_hash_column(index, 0, heap_code)
       when METHOD_VALUES then send_hash_column(index, 1, heap_code)
       when METHOD_SLICE  then send_slice(index, type_code, heap_code)
+      when METHOD_SUB    then sub_new_string(index, type_code, heap_code)
       when METHOD_NEW    then new_object(index, argc, unknown_code, type_code,
                                          heap_code, depth_code)
       when *PREDICATE_METHODS then blockless_predicate(code, index)

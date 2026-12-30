@@ -64,7 +64,7 @@ module FaRuby
     METHODS = {
       arrays:  %i[push each length size empty? << any? all? none?],
       hashes:  %i[key? keys values each length size empty? any? all? none?],
-      strings: %i[length size empty? <<],
+      strings: %i[length size empty? << sub],
     }.freeze
 
     # 機能の名前 => Ruby での書き方 (エラーに出す)

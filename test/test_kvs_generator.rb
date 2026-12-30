@@ -881,26 +881,26 @@ class TestKvsGenerator < Minitest::Test
   def test_述語は_1_つの枝で受ける
     source = FaRuby::KvsGenerator.new.generate.values.join
 
-    assert_equal 1, source.scan(/ELSE IF Z5 >= #{FaRuby::VmConstants::METHOD_ANY_P} THEN/).size,
-                 "述語の枝は 1 つだけ"
+    codes = FaRuby::VmConstants::PREDICATE_METHODS
+    range = /ELSE IF \(Z5 >= #{codes.min}\) AND \(Z5 <= #{codes.max}\) THEN/
+    assert_equal 1, source.scan(range).size, "述語の枝は 1 つだけ"
     FaRuby::VmConstants::PREDICATE_METHODS.each do |code|
       refute_match(/ELSE IF Z5 = #{code} THEN/, source,
                    "述語 #{code} が自分の枝を持っている (まとめ忘れ)")
     end
   end
 
-  # `Z5 >= 29` が成り立つ前提。**述語は番号の末尾に 3 つ並んでいる**
+  # 範囲 1 つで受ける前提。**述語の番号は連続している**
   #
-  # KV スクリプトに AND が無いため範囲は書けず、下限だけで受けています。
-  # 番号を増やして末尾でなくなると、その番号が述語として扱われます。
-  # 生成器も同じ前提を見て止まりますが、気付くのはここの方が早い。
-  def test_述語の番号は末尾に_3_つ並んでいる
+  # 連続していないと、間の番号まで述語として扱われます。生成器も同じ前提を
+  # 見て止まりますが、気付くのはここの方が早い。
+  #
+  # **末尾である必要はありません** (`sub` を後ろに足したときに上限を足しました)。
+  def test_述語の番号は連続している
     codes = FaRuby::VmConstants::PREDICATE_METHODS
 
     assert_equal 3, codes.size
-    assert_equal codes.min..codes.max, Range.new(*codes.minmax), "連続していること"
-    assert_equal codes.max, FaRuby::VmConstants::METHOD_NAMES.keys.max,
-                 "述語より大きいメソッド番号を作ってはいけない"
+    assert_equal codes, (codes.min..codes.max).to_a, "連続していること"
   end
 
   private
