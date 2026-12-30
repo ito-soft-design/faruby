@@ -390,6 +390,15 @@ module FaRuby
     METHOD_ANY_P   = 29   # any?
     METHOD_ALL_P   = 30   # all?
     METHOD_NONE_P  = 31   # none?
+    # 文字列の置換。**レシーバも引数 2 つも文字列**で、正規表現は扱いません
+    #
+    # **末尾に置くのは番号を振り直さずに済ませるため**です (METHOD_LOOP と
+    # 同じ理由)。これで「それ以上すべて」の区分が「文字列」になるので、述語は
+    # METHOD_NONE_P で区切ります。
+    # **`gsub` は入っていません。** 置き換えが何か所にもなると結果の長さを
+    # 走査の前に決められず、`vm_error` を FOR の中に置けません (BREAK は
+    # 内側のループを抜けるだけです)。別の段階にします。
+    METHOD_SUB     = 32   # sub。最初の 1 つだけ
 
     # レシーバが数値でなければならない範囲 (区分の先頭)
     METHOD_NUMERIC_MIN = METHOD_MOD
@@ -414,9 +423,11 @@ module FaRuby
       [METHOD_SLICE,   TT_DEVICE,  TT_DEVICE, "デバイス参照"],
       [METHOD_LOOP,    TT_OBJECT,  TT_OBJECT, "self"],
       [METHOD_NEW,     TT_CLASS,   TT_BUILTIN_CLASS, "クラス"],
-      # **末尾は any? / all? / none?** です。番号を振り直さずに足すため
-      # 末尾に置いたので、「それ以上すべて」の区分もここになります
-      [nil,            TT_ARRAY,   TT_HASH,   "配列・ハッシュ"],
+      # any? / all? / none?。番号を振り直さずに足すため末尾に置いたものです
+      [METHOD_NONE_P,  TT_ARRAY,   TT_HASH,   "配列・ハッシュ"],
+      # **末尾は sub** です。同じく末尾に足したので、「それ以上すべて」の
+      # 区分もここになります
+      [nil,            TT_STRING,  TT_STRING, "文字列"],
     ].freeze
 
     # メソッド番号 => 受け付けるレシーバのタグの範囲 ([下限, 上限])
@@ -466,6 +477,7 @@ module FaRuby
       "any?"   => [METHOD_ANY_P,  0],
       "all?"   => [METHOD_ALL_P,  0],
       "none?"  => [METHOD_NONE_P, 0],
+      "sub"    => [METHOD_SUB,    2],
       # 引数の数は initialize が決めるので、ここの 0 は使いません
       "new"    => [METHOD_NEW,    0],
     }.freeze

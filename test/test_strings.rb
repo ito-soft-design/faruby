@@ -922,6 +922,119 @@ class TestStrings < Minitest::Test
     assert_includes source, "新しいスロットは空から始める", "空から継ぎ足していない"
   end
 
+  # === 置換 (sub) ===
+  #
+  # **`sub` は `OP_SEND` です** (`*` の `OP_MUL` とは違い、組み込みメソッドの
+  # 表に載ります)。正規表現は扱わず、引数は文字列 2 つです。
+
+  def test_sub_replaces_the_first_match
+    sim = run_source(%($DM0T4 = "abcb".sub("b", "X")\n))
+    assert_finished sim
+
+    assert_equal [0x6158, 0x6362], words(sim, 0, 2), "aXcb になっていない"
+  end
+
+  # 見つからなければ元の写し (Ruby と同じ)
+  def test_sub_without_a_match_copies_the_string
+    sim = run_source(%($DM0T4 = "abcd".sub("x", "Y")\n))
+    assert_finished sim
+
+    assert_equal [0x6162, 0x6364], words(sim, 0, 2)
+  end
+
+  # **新しいスロットを取ります。** 元は変わりません
+  def test_sub_leaves_the_original_alone
+    sim = run_source(%(s = "abc"\nt = s.sub("b", "ZZ")\n$DM0 = s.length\n$DM1 = t.length\n))
+    assert_finished sim
+
+    assert_equal [3, 4], words(sim, 0, 2)
+  end
+
+  def test_sub_can_shorten_the_string
+    assert_result 1, %($DM0 = "abc".sub("bc", "").length\n)
+  end
+
+  def test_sub_can_lengthen_the_string
+    assert_result 5, %($DM0 = "abc".sub("b", "xyz").length\n)
+  end
+
+  def test_sub_replaces_the_whole_string
+    assert_result 2, %($DM0 = "abc".sub("abc", "ab").length\n)
+  end
+
+  # 探す文字列が空なら先頭に挟む (Ruby と同じ)
+  def test_sub_with_an_empty_pattern_inserts_at_the_head
+    sim = run_source(%($DM0T4 = "ab".sub("", "--")\n))
+    assert_finished sim
+
+    assert_equal [0x2D2D, 0x6162], words(sim, 0, 2)
+  end
+
+  def test_sub_on_an_empty_string_inserts_the_replacement
+    assert_result 1, %($DM0 = "".sub("", "-").length\n)
+  end
+
+  # 探す文字列の方が長ければ見つからない
+  def test_sub_with_a_longer_pattern_finds_nothing
+    assert_result 2, %($DM0 = "ab".sub("abc", "x").length\n)
+  end
+
+  def test_sub_replaces_a_multibyte_character
+    sim = run_source(%($DM0T6 = "あい".sub("い", "う")\n))
+    assert_finished sim
+
+    assert_equal [0xE381, 0x82E3, 0x8186], words(sim, 0, 3), "あう になっていない"
+  end
+
+  # **全角の 2 バイトめには当たりません。** Shift_JIS は自己同期しないので、
+  # 素のバイト照合だと `"１"` (0x82 0x50) の後半が `"P"` に当たります
+  def test_sub_does_not_match_inside_a_shift_jis_character
+    source = %(# encoding: shift_jis\n$DM0T2 = "\x82\x50".sub("P", "X")\n)
+    sim = run_source(source.dup.force_encoding("shift_jis"))
+    assert_finished sim
+
+    assert_equal [0x8250], words(sim, 0, 1), "全角の後半に当たった"
+  end
+
+  # 1 スロット (96 バイト) に収まらない結果は止める
+  def test_sub_that_overflows_the_slot_stops
+    sim = run_source(%(s = "x" * 95\n$DM0T2 = s.sub("x", "abc")\n))
+
+    assert_equal VM_ERROR, status(sim)
+    assert_equal FaRuby::OpcodeTable::HEAP_ERROR, error(sim)
+  end
+
+  def test_sub_with_a_non_string_pattern_stops
+    sim = run_source(%($DM0T2 = "abc".sub(1, "X")\n))
+
+    assert_equal VM_ERROR, status(sim)
+    assert_equal FaRuby::OpcodeTable::METHOD_TYPE_ERROR, error(sim)
+  end
+
+  def test_sub_with_a_non_string_replacement_stops
+    sim = run_source(%($DM0T2 = "abc".sub("b", 1)\n))
+
+    assert_equal VM_ERROR, status(sim)
+    assert_equal FaRuby::OpcodeTable::METHOD_TYPE_ERROR, error(sim)
+  end
+
+  # レシーバは文字列だけ (METHOD_RECEIVER_GROUPS の末尾)
+  def test_sub_on_a_number_stops
+    sim = run_source(%($DM0 = 1.sub("a", "b")\n))
+
+    assert_equal VM_ERROR, status(sim)
+    assert_equal FaRuby::OpcodeTable::METHOD_TYPE_ERROR, error(sim)
+  end
+
+  # 生成コードにも枝があること (実機でしか通らない経路)
+  def test_the_generated_code_replaces_strings
+    source = FaRuby::KvsGenerator.new.source
+
+    assert_includes source, "最後に試せる位置", "走査が無い"
+    assert_includes source, "置き換えた後ろの続き", "後半の継ぎ足しが無い"
+    assert_includes source, "置く文字列のスロット", "Z3 を控えていない"
+  end
+
   private
 
   # スロットのバイト列

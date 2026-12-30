@@ -102,6 +102,8 @@ class TestMethods < Minitest::Test
     "loop" => [TT_OBJECT, TT_OBJECT],
     # **`Array` / `Hash` も `new` を受けます** (TT_BUILTIN_CLASS)
     "new" => [TT_CLASS, TT_BUILTIN_CLASS],
+    # 文字列だけ。番号の末尾なので「それ以上すべて」の区分で受ける
+    "sub" => [TT_STRING, TT_STRING],
   }.freeze
 
   def test_methods_sort_by_receiver_type

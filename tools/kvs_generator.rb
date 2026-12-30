@@ -300,9 +300,13 @@ module FaRuby
 
     def reg_slot(name)      = devices.reg_slot([:reg, name], operand(name))
     def reg_next_slot(name) = devices.reg_slot([:reg_next, name], "#{operand(name)} + 1")
-    # 引数 2 個のメソッド (`[]`) の 2 つ目
-    def reg_third_slot(name)
-      devices.reg_slot([:reg_third, name], "#{operand(name)} + 2", z: Z_VALUE)
+    # 引数 2 個のメソッド (`[]` と `sub`) の 2 つ目
+    #
+    # **枝ごとに載せ直します** (branch に枝の名前を渡します)。同じ鍵で覚えると
+    # 先に通った枝の中の行を別の枝から読むことになり、`slot_ref` が止めます。
+    # 振り分けの枝はどれか 1 つしか通らないので、載せる行も枝の中に要ります。
+    def reg_third_slot(name, branch)
+      devices.reg_slot([:reg_third, branch, name], "#{operand(name)} + 2", z: Z_VALUE)
     end
     # 定数プールは固定領域 (FM) にある
     def pool_slot(name)
@@ -1900,27 +1904,7 @@ module FaRuby
         line "FOR #{str_index} = 0 TO Z6"
         indent
         string_byte_into_z7(str_index)
-        note "この位置が文字の先頭かどうか"
-        line "#{str_flag} = 1"
-        line "IF #{state(layout.str_encoding_addr)} = #{ENCODING_UTF8} THEN"
-        indent
-        note "継続バイト (10xxxxxx) は文字の途中"
-        if_("(Z7 >= 128) AND (Z7 < 192)") { line "#{str_flag} = 0" }
-        dedent
-        line "ELSE IF #{state(layout.str_encoding_addr)} = #{ENCODING_SJIS} THEN"
-        indent
-        if_else_block("#{str_skip} = 1") do
-          note "先導バイトの次は後続バイト"
-          line "#{str_flag} = 0"
-          line "#{str_skip} = 0"
-        end
-        note "先導バイト (0x81-0x9F, 0xE0-0xEF) なら次のバイトは後続"
-        if_(in_range("Z7", 129, 159)) { line "#{str_skip} = 1" }
-        if_(in_range("Z7", 224, 239)) { line "#{str_skip} = 1" }
-        end_block
-        dedent
-        line "END IF"
-        note "ASCII はどのバイトも文字の先頭なので何も見ない"
+        char_head_flag(str_skip)
         if_("#{str_flag} = 1") do
           if_("#{str_target} <= #{layout.max_string_bytes}") do
             note "探している文字なら位置を控える。次の切れ目がその文字の終わり"
@@ -1933,6 +1917,37 @@ module FaRuby
         dedent
         line "NEXT"
       end
+    end
+
+    # Z7 のバイトが文字の先頭なら str_flag に 1、文字の途中なら 0 を置く
+    #
+    # carry は**先導バイトを越えた印**です (Shift_JIS だけで使います)。
+    # 走査の前に 0 を入れてから、位置を 1 つずつ進めながら呼びます。
+    #
+    # **Shift_JIS は自己同期しません。** 後続バイトの範囲が ASCII と重なるので、
+    # バイト 1 つを見ても先導か後続か分かりません。必ず先頭から走査します。
+    def char_head_flag(carry)
+      note "この位置が文字の先頭かどうか"
+      line "#{str_flag} = 1"
+      line "IF #{state(layout.str_encoding_addr)} = #{ENCODING_UTF8} THEN"
+      indent
+      note "継続バイト (10xxxxxx) は文字の途中"
+      if_("(Z7 >= 128) AND (Z7 < 192)") { line "#{str_flag} = 0" }
+      dedent
+      line "ELSE IF #{state(layout.str_encoding_addr)} = #{ENCODING_SJIS} THEN"
+      indent
+      if_else_block("#{carry} = 1") do
+        note "先導バイトの次は後続バイト"
+        line "#{str_flag} = 0"
+        line "#{carry} = 0"
+      end
+      note "先導バイト (0x81-0x9F, 0xE0-0xEF) なら次のバイトは後続"
+      if_(in_range("Z7", 129, 159)) { line "#{carry} = 1" }
+      if_(in_range("Z7", 224, 239)) { line "#{carry} = 1" }
+      end_block
+      dedent
+      line "END IF"
+      note "ASCII はどのバイトも文字の先頭なので何も見ない"
     end
 
     # スロット番号の式からスロットの見出しを Z3 に置く
@@ -2099,6 +2114,147 @@ module FaRuby
       append_string_bytes
 
       alloc_commit(dest, TT_STRING)
+    end
+
+    # R[a] = R[a].sub(R[a+1], R[a+2])。**最初の 1 か所だけ**を置き換える
+    #
+    # 正規表現は扱いません (`Regexp` が無いため)。引数は文字列 2 つです。
+    #
+    # **探すのと組み立てるのを 2 段に分けます。** `vm_error` は BREAK なので
+    # FOR の中では使えません (内側のループを抜けるだけです)。長さの検査を
+    # 走査の外に置くために、先に位置だけを求めます。
+    #
+    # 組み立ては `+` と同じ継ぎ足しのヘルパーを 3 回呼ぶだけです —
+    # **前半・置く文字列・後半**。見つからなければ元の写しを返します
+    # (Ruby と同じく、元は変わりません)。
+    #
+    # 作業に使う VM 状態のワード (**継ぎ足しが潰すものは避ける**):
+    #   str_saved_z   置く文字列のスロット番号 (**Z3 を潰す前に控える**)
+    #   str_count     元のバイト数
+    #   str_target    探す長さ → 位置が決まった後は**置く長さ**に持ち替える
+    #   str_found     最初に合った位置 (無ければ str_count + 1)
+    #   str_found_end 置き換えた後ろの続き (str_found + 探す長さ)
+    #   str_flag      見つかったかどうか
+    def sub_string(dest, rhs, repl, type_code, heap_code)
+      if_("#{rhs.tag} <> #{TT_STRING}") do
+        note "探す文字列"
+        vm_error(type_code)
+      end
+      if_("#{repl.tag} <> #{TT_STRING}") do
+        note "置く文字列"
+        vm_error(type_code)
+      end
+
+      note "**3 つめのオペランドは Z3 に載っています。** 組み立てで潰すので先に控える"
+      line "#{str_saved_z} = #{repl.value}   ' 置く文字列のスロット"
+      alloc_check(heap_code)
+
+      string_header_into(4, dest.value)
+      line "#{str_count} = #{word_at(4, MemoryLayout::ARRAY_LENGTH)}   ' 元のバイト数"
+      string_header_into(4, rhs.value)
+      line "#{str_target} = #{word_at(4, MemoryLayout::ARRAY_LENGTH)}   ' 探す長さ"
+      find_substring(dest, rhs)
+
+      if_else_block("#{str_found} > #{str_count}") do
+        note "見つからない。前半を全部、後半は無しにして元の写しにする"
+        line "#{str_flag} = 0"
+        line "#{str_found} = #{str_count}"
+        line "#{str_found_end} = #{str_count}"
+      end
+      line "#{str_flag} = 1"
+      line "#{str_found_end} = #{str_found} + #{str_target}   ' 置き換えた後ろの続き"
+      end_block
+
+      note "探す長さはもう使わない。**置く長さに持ち替える** (継ぎ足しが潰さない場所)"
+      string_header_into(4, str_saved_z)
+      line "#{str_target} = #{word_at(4, MemoryLayout::ARRAY_LENGTH)}"
+      if_("#{str_flag} = 0") { line "#{str_target} = 0   ' 見つからないので置かない" }
+
+      note "**置き換えは 1 か所だけ**なので結果の長さは先に決まる。FOR の外で見る"
+      line "Z5 = #{str_count} - #{str_found_end}   ' 後半のバイト数"
+      line "Z6 = #{str_found} + #{str_target}"
+      line "Z6 = Z6 + Z5"
+      if_("Z6 > #{layout.max_string_bytes}") { vm_error(heap_code) }
+
+      note "新しいスロットへ 前半 + 置く文字列 + 後半 を継ぎ足す"
+      alloc_header_into(3)
+      line "#{word_at(3, MemoryLayout::ARRAY_LENGTH)} = 0"
+      line "#{scratch32} = 0   ' 空から始める"
+
+      string_header_into(4, dest.value)
+      line "#{scratch32_b} = #{str_found}   ' 前半"
+      append_string_bytes
+
+      string_header_into(4, str_saved_z)
+      line "#{scratch32_b} = #{str_target}   ' 置く文字列"
+      append_string_bytes
+
+      string_header_into(4, dest.value)
+      line "#{scratch32_b} = #{str_count} - #{str_found_end}   ' 後半"
+      append_string_bytes(source_offset: str_found_end)
+
+      alloc_commit(dest, TT_STRING)
+    end
+
+    # 元の文字列から探す文字列の最初の位置を str_found に置く
+    #
+    # 入力  str_count  元のバイト数
+    #       str_target 探す長さ
+    # 出力  str_found  最初に合った位置 (無ければ str_count + 1)
+    #
+    # **文字の先頭でだけ突き合わせます。** Shift_JIS は自己同期しないので、
+    # 素のバイト照合だと全角の 2 バイトめに当たってしまいます (`"/"` が
+    # `"ソ"` の後半に当たる類)。切れ目の判定は `length` の走査と同じです。
+    #
+    # **BREAK は使いません。** 見つけた後は比較で飛ばします (命令ループの
+    # BREAK と見分けが付かなくなるため)。
+    def find_substring(dest, rhs)
+      line "#{str_found} = #{str_count} + 1   ' 見つからない印"
+      if_else_block("#{str_target} = 0") do
+        note "探す文字列が空。Ruby の sub と同じく先頭に挟む"
+        line "#{str_found} = 0"
+      end
+      if_("#{str_count} >= #{str_target}") do
+        line "#{str_skip} = 0"
+        line "Z6 = #{str_count} - #{str_target}   ' 最後に試せる位置"
+        line "FOR #{str_index} = 0 TO Z6"
+        indent
+        if_("#{str_found} > #{str_count}") do
+          note "まだ見つかっていないときだけ見る"
+          string_header_into(4, dest.value)
+          string_byte_into_z7(str_index)
+          char_head_flag(str_skip)
+          if_("#{str_flag} = 1") do
+            compare_substring_at(dest, rhs)
+            if_("#{str_flag} = 1") { line "#{str_found} = #{str_index}" }
+          end
+        end
+        dedent
+        line "NEXT"
+      end
+      end_block
+    end
+
+    # str_index の位置から探す文字列と突き合わせ、合えば str_flag に 1 を残す
+    #
+    # **内側の FOR には Z5 を使います。** 上限の Z6 は外側の FOR が持って
+    # いるので触れません。合わなくなった後は比較で飛ばします。
+    def compare_substring_at(dest, rhs)
+      line "#{str_temp} = #{str_target} - 1"
+      line "FOR Z5 = 0 TO #{str_temp}"
+      indent
+      if_("#{str_flag} = 1") do
+        note "まだ合っているあいだだけ見る"
+        string_header_into(4, dest.value)
+        line "#{str_limit} = #{str_index} + Z5   ' 元の位置"
+        string_byte_into_z7(str_limit)
+        line "#{str_limit} = Z7   ' 元のバイト"
+        string_header_into(4, rhs.value)
+        string_byte_into_z7("Z5")
+        if_("#{str_limit} <> Z7") { line "#{str_flag} = 0" }
+      end
+      dedent
+      line "NEXT"
     end
 
     # 配列をデバイスへ写す
@@ -3074,22 +3230,24 @@ module FaRuby
     # 答えを分ける同じコードなので、番号ごとに並べると**同じ 180 行が 3 つ**
     # 並びます (まとめる前の vm_09_group5 はこれで 370 行ふくらんでいました)。
     #
-    # **条件は `Z5 >= 29` の 1 つだけ**です。KV スクリプトに AND が無く範囲は
-    # 書けませんが、述語の番号は連続していて**しかも末尾**なので下限で足ります。
-    # その前提が崩れたらここで止めます (番号を増やすときに気付けるように)。
+    # **条件は番号の範囲 1 つ**です。述語の番号が連続していることだけが前提で、
+    # 崩れたらここで止めます (番号を増やすときに気付けるように)。
+    #
+    # **以前は下限 (`Z5 >= 29`) だけで受けていました。** 述語が番号の末尾
+    # だったためです。`sub` (32) を後ろに足したときに上限を足しました。
     def dispatch_branches
       codes = plain_methods.keys
       predicates = codes & PREDICATE_METHODS
       branches = (codes - PREDICATE_METHODS).map { |code| [[code], "Z5 = #{code}"] }
       return branches if predicates.empty?
 
-      unless predicates == PREDICATE_METHODS && predicates.max == METHOD_NAMES.keys.max
+      unless predicates == PREDICATE_METHODS &&
+             predicates == (predicates.min..predicates.max).to_a
         raise ArgumentError,
-              "述語は番号の末尾に 3 つ揃っている前提です " \
-              "(#{predicates.inspect} / 最大 #{METHOD_NAMES.keys.max})"
+              "述語は連続した番号で揃っている前提です (#{predicates.inspect})"
       end
 
-      branches << [predicates, "Z5 >= #{predicates.min}"]
+      branches << [predicates, in_range("Z5", predicates.min, predicates.max)]
     end
 
     # メソッド番号からレシーバに要求される型を検査する
@@ -3592,7 +3750,10 @@ end
       when METHOD_KEY_P  then key_p_into(dest, rhs)
       when METHOD_KEYS   then hash_column_into(dest, Z_HASH_KEYS, heap_code)
       when METHOD_VALUES then hash_column_into(dest, Z_HASH_VALUES, heap_code)
-      when METHOD_SLICE  then slice_into(dest, rhs, reg_third_slot(name), type_code, heap_code)
+      when METHOD_SLICE  then slice_into(dest, rhs, reg_third_slot(name, :slice),
+                                         type_code, heap_code)
+      when METHOD_SUB    then sub_string(dest, rhs, reg_third_slot(name, :sub),
+                                         type_code, heap_code)
       when METHOD_NEW    then new_object(name, rhs, argc_name, unknown_code,
                                          type_code, heap_code, depth_code)
       when *PREDICATE_METHODS
